@@ -12,7 +12,8 @@ permissions:
 jobs:
   offline:
     name: Inventory/unit tests and Ruff
-    runs-on: ubuntu-24.04
+    # Ubuntu 24.04 ships Podman 4.9, whose Quadlet rejects Pod= in container units.
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Check out source
