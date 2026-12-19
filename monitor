@@ -1,0 +1,337 @@
+#!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: GPL-3.0-only
+"""Devfleet Monitor: check an inventory, preview it offline, or run an approved instance."""
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import stat
+import sys
+import tomllib
+from pathlib import Path
+
+PLATFORM = "fedora-44-x86_64"
+PRIVATE = tuple(
+    map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+)
+DEFAULTS = {
+    "scrape_interval_seconds": 30,
+    "scrape_timeout_seconds": 10,
+    "retention_days": 15,
+    "retention_gib": 2,
+}
+# Prometheus stores durations in signed nanoseconds and size limits in bytes.
+INT64_MAX = 2**63 - 1
+SECONDS_MAX = INT64_MAX // 10**9
+
+
+def fields(table, path, required, optional=()):
+    if not isinstance(table, dict):
+        raise TypeError(f"{path}: expected a table")
+    missing = set(required) - table.keys()
+    extra = table.keys() - set(required) - set(optional)
+    if missing:
+        raise ValueError(f"{path}: missing {', '.join(sorted(missing))}")
+    if extra:
+        raise ValueError(f"{path}: unknown field(s) {', '.join(sorted(extra))}")
+
+
+def name(value, path):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}", value
+    ):
+        raise ValueError(
+            f"{path}: expected a simple name, not a command or address with options"
+        )
+
+
+def choice(value, path, allowed):
+    if value not in allowed:
+        raise ValueError(f"{path}: expected one of {', '.join(allowed)}")
+
+
+def port(value, path, taken):
+    if type(value) is not int or not 1024 <= value <= 65535 or value in taken:
+        raise ValueError(
+            f"{path}: expected a unique, unreserved port from 1024 to 65535"
+        )
+    taken.add(value)
+
+
+def validate(site):
+    fields(site, "site", ["version", "controller", "subjects"], ["collection"])
+    if type(site["version"]) is not int or site["version"] != 1:
+        raise ValueError("version: only inventory version 1 is supported")
+    server = site["controller"]
+    fields(
+        server,
+        "controller",
+        [
+            "platform",
+            "interface",
+            "zone",
+            "address",
+            "allow_from",
+            "port",
+            "certificate",
+            "startup",
+        ],
+    )
+    choice(server["platform"], "controller.platform", [PLATFORM])
+    choice(server["certificate"], "controller.certificate", ["generate", "supplied"])
+    choice(server["startup"], "controller.startup", ["login", "boot"])
+    for key in ("interface", "zone"):
+        name(server[key], "controller." + key)
+    if len(server["interface"]) > 15:
+        raise ValueError("controller.interface: exceeds Linux interface name length")
+    if not isinstance(server["address"], str) or not isinstance(
+        server["allow_from"], str
+    ):
+        raise TypeError("controller: expected IPv4 address and CIDR strings")
+    address = ipaddress.IPv4Address(server["address"])
+    network = ipaddress.IPv4Network(server["allow_from"])
+    if not any(address in n for n in PRIVATE) or not any(
+        network.subnet_of(n) for n in PRIVATE
+    ):
+        raise ValueError(
+            "controller: use a private IPv4 address and trusted private CIDR"
+        )
+    ports = {19090}
+    port(server["port"], "controller.port", ports)
+
+    settings = site.setdefault("collection", {})
+    fields(settings, "collection", [], DEFAULTS)
+    for key, default in DEFAULTS.items():
+        value = settings.setdefault(key, default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"collection.{key}: expected a positive integer")
+    if settings["scrape_timeout_seconds"] >= settings["scrape_interval_seconds"]:
+        raise ValueError("collection: scrape timeout must be shorter than the interval")
+    if settings["scrape_interval_seconds"] > SECONDS_MAX:
+        raise ValueError(
+            "collection: scrape interval exceeds Prometheus duration range"
+        )
+    if (
+        settings["retention_days"] > SECONDS_MAX // 86400
+        or settings["retention_gib"] > INT64_MAX // 2**30
+    ):
+        raise ValueError("collection: retention exceeds Prometheus storage range")
+
+    if not isinstance(site["subjects"], list) or not site["subjects"]:
+        raise ValueError("subjects: list at least one named subject")
+    seen = {"label": set(), "ssh_alias": set(), "expected_host": set()}
+    for index, node in enumerate(site["subjects"]):
+        path = f"subjects[{index}]"
+        fields(node, path, [*seen, "local_port", "platform", "mode"], ["via"])
+        choice(node["platform"], path + ".platform", [PLATFORM])
+        choice(node["mode"], path + ".mode", ["existing", "manual", "assisted"])
+        port(node["local_port"], path + ".local_port", ports)
+        for key, values in seen.items():
+            name(node[key], f"{path}.{key}")
+            value = node[key].lower()
+            if value in values:
+                raise ValueError(f"{path}.{key}: duplicate")
+            values.add(value)
+        if "via" in node:
+            name(node["via"], path + ".via")
+            if node["via"].lower() == node["ssh_alias"].lower():
+                raise ValueError(f"{path}.via: cannot jump through itself")
+
+
+def render(site):
+    settings = site["collection"]
+    targets = [
+        {
+            "targets": [f"127.0.0.1:{node['local_port']}"],
+            "labels": {"instance": node["label"]},
+        }
+        for node in sorted(site["subjects"], key=lambda item: item["label"])
+    ]
+    return {
+        "global": {
+            "scrape_interval": f"{settings['scrape_interval_seconds']}s",
+            "scrape_timeout": f"{settings['scrape_timeout_seconds']}s",
+        },
+        "storage": {
+            "tsdb": {
+                "retention": {
+                    "time": f"{settings['retention_days']}d",
+                    "size": f"{settings['retention_gib']}GB",
+                }
+            }
+        },
+        "scrape_configs": [{"job_name": "node", "static_configs": targets}],
+    }
+
+
+def package():
+    """Import the sibling hmos package; python3 -I leaves it off sys.path."""
+    here = Path(__file__).resolve().parent
+    for path in [here / "hmos", *(here / "hmos").glob("*.py")]:
+        info = path.lstat()
+        if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            raise ValueError(f"{path}: must not be writable by other accounts")
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"{path}: refusing a symbolic link")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(here))
+
+
+def flags(parser, args):
+    """Flag combinations, checked before reading the inventory."""
+    live = [
+        f"--{key.replace('_', '-')}"
+        for key in ("ssh_config", "approve_server", "approve_host", "publish")
+        + ("allow_linger", "cert_file", "key_file")
+        if getattr(args, key)
+    ]
+    action = args.action
+    if action == "check" and (args.dry_run or args.format != "summary"):
+        parser.error("use apply --dry-run to render a preview")
+    if action == "check" and (live or args.instance):
+        parser.error("check takes only --inventory")
+    if args.dry_run and (action != "apply" or live):
+        parser.error("apply --dry-run is offline: only --format and --instance apply")
+    if args.format != "summary" and not args.dry_run:
+        parser.error("--format needs apply --dry-run")
+    if action == "check" or args.dry_run:
+        return
+    if action == "apply" and not (
+        args.instance and args.ssh_config and args.approve_server
+    ):
+        parser.error(
+            "apply requires --dry-run for an offline preview, or --instance, "
+            "--ssh-config, --approve-server and --approve-host for every subject"
+        )
+    server, hosts = action not in ("status", "preview"), action != "status"
+    granted = (args.approve_server or not server) and (args.approve_host or not hosts)
+    if not (args.instance and args.ssh_config and granted):
+        approve = " --approve-server" * server + " --approve-host" * hosts
+        parser.error(f"{action} requires --instance --ssh-config{approve}")
+    allowed = {
+        "status": {"--ssh-config"},
+        "preview": {"--ssh-config", "--approve-host"},
+        "update-exporter": {"--ssh-config", "--approve-server", "--approve-host"},
+        "remove": {
+            "--ssh-config",
+            "--approve-server",
+            "--approve-host",
+            "--allow-linger",
+        },
+    }.get(action, set(live))
+    if set(live) - allowed:
+        parser.error(f"{action} does not take {', '.join(sorted(set(live) - allowed))}")
+
+
+def approvals(parser, args, site):
+    """Hosts named for a change and certificate files, against the inventory."""
+    if args.action in ("check", "status") or args.dry_run:
+        return
+    labels = sorted(node["label"] for node in site["subjects"])
+    named = sorted(args.approve_host)
+    if args.action in ("apply", "remove") and named != labels:
+        parser.error(
+            f"{args.action} needs one --approve-host for each of: {' '.join(labels)}"
+        )
+    single = args.action in ("update-exporter", "preview")
+    if single and (len(named) != 1 or named[0] not in labels):
+        parser.error(
+            f"{args.action} needs exactly one --approve-host for a known subject"
+        )
+    supplied = site["controller"]["certificate"] == "supplied"
+    files = [args.cert_file, args.key_file]
+    if args.action == "apply" and supplied != all(files) or any(files) and not supplied:
+        parser.error(
+            "--cert-file and --key-file: both required with certificate = supplied, else neither"
+        )
+    if any(path and not path.is_file() for path in files):
+        parser.error("--cert-file and --key-file must be readable files")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "action",
+        choices=["check", "apply", "status", "preview", "update-exporter", "remove"],
+    )
+    parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--format", choices=["summary", "prometheus"], default="summary"
+    )
+    parser.add_argument("--instance", metavar="SLUG")
+    parser.add_argument("--ssh-config", type=Path, metavar="FILE")
+    parser.add_argument("--approve-server", action="store_true")
+    parser.add_argument("--approve-host", action="append", default=[], metavar="LABEL")
+    parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--allow-linger", action="store_true")
+    parser.add_argument("--cert-file", type=Path, metavar="FILE")
+    parser.add_argument("--key-file", type=Path, metavar="FILE")
+    args = parser.parse_args()
+    flags(parser, args)
+    try:
+        with args.inventory.open("rb") as stream:
+            site = tomllib.load(stream)
+        validate(site)
+    except (OSError, TypeError, ValueError) as error:
+        parser.error(str(error))
+    approvals(parser, args, site)
+    if args.instance:
+        try:
+            package()
+            from hmos import units
+
+            units.Layout(args.instance, Path.home())
+        except (ImportError, OSError, ValueError) as error:
+            parser.error(str(error))
+        if not args.dry_run:
+            from hmos import controller
+
+            sys.exit(controller.main(args.action, site, render(site), args))
+
+    if args.action == "check":
+        print(
+            f"Valid inventory: {len(site['subjects'])} subjects. No live checks performed."
+        )
+        return
+    config = render(site)
+    if args.format == "prometheus":
+        json.dump(config, sys.stdout, indent=2)
+        print()
+        return
+    detail = []
+    if args.instance:
+        from hmos import controller
+
+        try:
+            detail = controller.dry_run(site, config, args.instance)
+        except (ImportError, OSError, ValueError, RuntimeError) as error:
+            parser.error(str(error))
+    server = site["controller"]
+    print("Offline proposal only. No hosts contacted; no changes made.")
+    print(
+        f"+ authenticated LAN HTTPS :{server['port']}, TLS: {server['certificate']}, "
+        f"startup: {server['startup']}"
+    )
+    for node in site["subjects"]:
+        route = "via jump" if "via" in node else "direct"
+        print(
+            f"+ {node['label']}: 127.0.0.1:{node['local_port']} -> SSH {route} -> "
+            f"127.0.0.1:9100; {node['mode']}"
+        )
+    retention = config["storage"]["tsdb"]["retention"]
+    print(
+        f"+ scrape every {config['global']['scrape_interval']}; "
+        f"retain {retention['time']} or {retention['size']}, whichever comes first"
+    )
+    print(
+        "! Pending: verify identities, SSH forwarding, ports, TLS and firewall policy."
+    )
+    for line in detail:
+        print(line)
+
+
+if __name__ == "__main__":
+    main()

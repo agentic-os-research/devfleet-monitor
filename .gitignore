@@ -1,0 +1,15 @@
+__pycache__/
+.ruff_cache/
+site.toml
+*.local.toml
+private/
+pm/state/
+*.key
+*.pem
+*.qcow2
+*.iso
+*.crt
+*.sqlite*
+*.local.conf
+.venv/
+lab-state/

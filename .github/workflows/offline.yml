@@ -1,0 +1,46 @@
+name: Offline checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Inventory/unit tests and Ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        # actions/setup-python v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+          token: ""
+
+      - name: Install pinned Ruff
+        run: >-
+          python -m pip install --no-cache-dir --disable-pip-version-check
+          --no-input --no-deps ruff==0.16.7
+
+      # This test run is offline. Unit service calls are faked; optional ssh -G
+      # and Quadlet/systemd-analyze checks skip when their tools are absent.
+      # Promtool acceptance remains a Fedora maintainer check.
+      - name: Run offline inventory and unit tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Run Ruff lint
+        run: ruff check --no-cache monitor lab hmos tests
+
+      - name: Check Ruff formatting
+        run: ruff format --check --no-cache monitor lab hmos tests

@@ -1,0 +1,35 @@
+# Synthetic example only. Keep real site files outside the checkout.
+version = 1
+
+[controller]
+platform = "fedora-44-x86_64"
+interface = "lab0"
+zone = "home"
+address = "10.77.0.10"
+allow_from = "10.77.0.0/24"
+port = 3000
+certificate = "generate"
+startup = "login"
+
+[collection]
+scrape_interval_seconds = 30
+scrape_timeout_seconds = 10
+retention_days = 15
+retention_gib = 2
+
+[[subjects]]
+label = "node-a"
+platform = "fedora-44-x86_64"
+ssh_alias = "workstation"
+expected_host = "machine-a"
+local_port = 19100
+mode = "existing"
+
+[[subjects]]
+label = "node-b"
+platform = "fedora-44-x86_64"
+ssh_alias = "builder"
+expected_host = "machine-b"
+via = "gateway"
+local_port = 19101
+mode = "manual"

@@ -1,0 +1,4 @@
+target-version = "py311"
+
+[lint]
+extend-select = ["I", "PLW1510", "TRY004"]

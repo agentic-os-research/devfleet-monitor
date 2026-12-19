@@ -1,0 +1,31 @@
+#!/usr/bin/env -S python3 -I
+# SPDX-License-Identifier: GPL-3.0-only
+"""Disposable two-guest acceptance lab: up, verify and down. See docs/lab.md."""
+
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def package():
+    """Import the sibling hmos package; python3 -I leaves it off sys.path."""
+    here = Path(__file__).resolve().parent
+    for path in [here / "hmos", *(here / "hmos").glob("*.py")]:
+        info = path.lstat()
+        if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            raise ValueError(f"{path}: must not be writable by other accounts")
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"{path}: refusing a symbolic link")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(here))
+
+
+if __name__ == "__main__":
+    try:
+        package()
+    except (OSError, ValueError) as error:
+        sys.exit(f"lab: {error}")
+    from hmos import lab
+
+    sys.exit(lab.main())
