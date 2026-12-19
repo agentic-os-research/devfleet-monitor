@@ -1,17 +1,23 @@
 # Devfleet Monitor
 
-Monitor Linux workstations and servers wherever SSH can reach them. Keep
-the dashboard on your trusted LAN and the metrics ports off the network.
+**Devfleet Monitor is an agentic skill for Copilot CLI.** Install the skill,
+then use it to build your own private monitor for Linux workstations and
+servers reachable over SSH.
 
-**Experimental, developed on Fedora 44 x86_64.** The skill helps you plan.
-The separate `monitor` command previews and, with explicit approvals, applies
-the plan. Before the rename to `devfleet-monitor`, the
+Tell Copilot which machines to monitor, how to reach them and who should
+see the dashboard. It helps you choose a sampling interval and retention
+period, plan each host's setup and preview the configuration offline.
+The bundled `monitor` command applies the plan only with your explicit
+approval. Once deployed, Prometheus collects metrics and Grafana displays
+them on your trusted LAN without needing Copilot.
+
+**Experimental, developed on Fedora 44 x86_64.** Before the rename to `devfleet-monitor`, the
 [Fedora 44 acceptance run](ROADMAP.md#minimal-acceptance-lab) passed all
 22 steps with two disposable guests and one local server.
 Other distributions, releases, architectures and operating systems are
 unproven. Contributions welcome.
 
-## Try it with Copilot CLI
+## 1. Install the skill in Copilot CLI
 
 Review a complete checkout at a trusted revision. Install the **whole**
 `devfleet-monitor` directory under `~/.copilot/skills/` (personal)
@@ -27,11 +33,24 @@ copilot skill list --json
 
 Check the active path, especially if there are duplicate names. A link
 tracks edits to its source. Start a new session or use `/skills reload`.
-Run `/devfleet-monitor`, then paste and customize the `/plan` starter
-it gives you. See [a worked conversation](examples/start-here.md).
-The companion planner is optional. Nothing is installed by invoking the skill.
 
-## Try it without an agent
+## 2. Use the skill to design your monitor
+
+Run `/devfleet-monitor`. It returns an editable `/plan` prompt and stops.
+Customize the prompt and send it back. For example:
+
+```text
+/plan Use devfleet-monitor. Monitor my workstation directly and my build
+server through a jump host. Show both on one dashboard on my laptop.
+Keep 7 days of metrics. Plan offline and ask before connecting to anything.
+```
+
+See [a worked conversation](examples/start-here.md). The companion planner
+is optional. Installing or invoking the skill does not deploy monitoring.
+
+## 3. Preview the configuration
+
+You can also use the bundled command without an agent.
 
 From the project root with Python 3.11+ (standard library only):
 
@@ -57,7 +76,7 @@ Exporter listens on loopback. SSH clients and a rootless Podman pod run on
 the monitoring server. A failed scrape can mean an interrupted route, not
 a powered-off machine. Prometheus has no backfill when the server sleeps.
 
-## From preview to a working system
+## 4. Review and deploy your monitor
 
 1. Make a private inventory and a dedicated SSH file. Follow the
    [subject guide](docs/subjects.md) to pin host identities and choose
