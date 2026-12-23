@@ -298,6 +298,39 @@ class Helper(unittest.TestCase):
         self.assertFalse(self.helper("update-exporter")["changed"])
         self.assertFalse(self.helper("check").get("update"))
 
+    def test_completed_request_retry_keeps_upgrade_result_and_checks_drift(self):
+        self.helper("apply")
+        self.host.tx = UPGRADE
+        request = "b" * 32
+        first = self.helper("update-exporter", request=request)
+        receipt = self.helper("check")["update"]
+        self.assertTrue(first["changed"])
+
+        self.host.tx = None
+        self.host.calls.clear()
+        retry = self.helper("update-exporter", request=request)
+        self.assertEqual(retry, first)
+        self.assertEqual(self.helper("check")["update"], receipt)
+        with mock.patch.object(self.host, "active", "inactive"):
+            self.helper("update-exporter", request=request, code=3)
+        self.host.nevra = NEVRA
+        self.helper("update-exporter", request=request, code=3)
+        self.assertEqual(self.helper("check")["update"], receipt)
+        self.assertEqual(self.host.mutations(), [])
+
+    def test_completed_noop_cannot_install_a_later_upgrade(self):
+        self.helper("apply")
+        self.host.tx = None
+        request = "c" * 32
+        first = self.helper("update-exporter", request=request)
+        self.assertFalse(first["changed"])
+
+        self.host.tx = UPGRADE
+        self.host.calls.clear()
+        self.assertEqual(self.helper("update-exporter", request=request), first)
+        self.assertEqual(self.host.mutations(), [])
+        self.assertTrue(self.helper("update-exporter", request="d" * 32)["changed"])
+
     def test_only_updates_take_a_well_formed_request(self):
         for action, request in (("apply", "a" * 32), ("update-exporter", "invalid")):
             with self.subTest(action=action), mock.patch("sys.stderr"):

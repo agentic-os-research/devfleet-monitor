@@ -165,7 +165,8 @@ sudo -A rm /root/hmos-INSTANCE/exporter.py && sudo -A rmdir /root/hmos-INSTANCE
   is not root-owned or is writable by others.
 - Omit the preview for removal. For a controller-requested update append
   the supplied request ID after `INSTANCE` on the **update command only**.
-  Do not omit or reuse it.
+  Keep that ID for retries of this handoff only. Use a new request for
+  another update.
 
 **Controller-requested updates** always hand off. The administrator runs
 the checked file, then the operator follows the
@@ -194,6 +195,11 @@ python3 -I exporter.py update-exporter EXPECTED_HOST INSTANCE [REQUEST]
   package version and change result only after verifying the running
   exporter. `check` returns this receipt. The ID correlates the handoff;
   it is neither a credential nor proof against a dishonest subject.
+- If the reply was lost, try controller verification first. Repeating the
+  latest completed request rechecks the installation and running exporter,
+  then returns the original result without starting a new transaction or
+  restarting the service. Only the latest receipt is kept. Do not replay
+  old instructions after another handoff or cancellation.
 - Runs are serialized with a lock. The helper never sources text from
   the site.
 

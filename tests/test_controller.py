@@ -1068,6 +1068,9 @@ class Controller(unittest.TestCase):
             self.assertIn("not verified", out)
             self.assertNotIn("ok node-b", out)
             exporter.run(guest, "update-exporter", "machine-b", "lab", request)
+            # The administrator lost the reply and repeated the same handoff.
+            guest.tx = None
+            exporter.run(guest, "update-exporter", "machine-b", "lab", request)
             with mock.patch.object(guest, "nevra", "node-exporter-1.0-1.fc44.x86_64"):
                 self.assertIn("not verified", update(verify=True)[1])
             self.host.metrics["node-b"] = {"age": "60"}

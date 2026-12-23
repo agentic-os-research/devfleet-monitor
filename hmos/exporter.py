@@ -576,6 +576,28 @@ def update(host, expected, instance, state, request=None):
     verify_package(host, state["package"])
     if digest(read(host, DEFAULTS)) != state.get("desired"):
         raise Refused(f"{DEFAULTS} was edited outside the helper; review it")
+    receipt = state.get("update")
+    if (
+        request is not None
+        and isinstance(receipt, dict)
+        and receipt.get("request") == request
+    ):
+        # A lost reply does not authorize a second transaction for this request.
+        if (
+            state["phase"] != "active"
+            or state.get("last") != "update-exporter"
+            or type(receipt.get("changed")) is not bool
+            or receipt.get("nevra") != state["nevra"]
+            or package(host) != (state["package"], state["nevra"])
+        ):
+            raise Refused(
+                "completed update no longer matches the installation; review by hand"
+            )
+        return {
+            "changed": receipt["changed"],
+            "nevra": receipt["nevra"],
+            **verify_running(host, expected),
+        }
     store, changes = preview(host, "upgrade", state["package"])
     if store is not None:
         state["phase"] = "updating"
