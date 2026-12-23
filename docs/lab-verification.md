@@ -3,8 +3,9 @@
 `hmos/lab_verify.py` is the acceptance check for the
 [minimal acceptance lab](../ROADMAP.md#minimal-acceptance-lab).
 The lab command owns the guests and their network. This module owns only the
-checks and the controller-side cleanup. The recorded Fedora 44 run passed
-all 22 steps and the separate teardown.
+checks and the controller-side cleanup. The historical 22-step pass and
+teardown predate the staged-file and update checks below. They are **not**
+acceptance of the current package.
 The offline doubles in `tests/test_lab_verify.py` exercise the workflow.
 A separate rootless container check exercised the real browser step using
 two synthetic exporters, without a guest, external listener or firewall rule.
@@ -52,7 +53,7 @@ checkout's `monitor` by absolute path.
 | `guests` | Identity, read-only `/mnt/hmos`, and `hmos.repo` as the only active `.repo` file: `fedora` from `file:///mnt/hmos/base`, `updates` from `file:///mnt/hmos/empty`, signature checks enabled, no network URL. Disabled originals are retained. No exporter is installed. |
 | `wrong-key` | `monitor preview` refuses with `Host key verification failed`, using an isolated copy of the aliases where node-a, then node-b, has only the other guest's host key. |
 | `handoff-a` | The first `monitor apply --publish` stops with node-a's handoff, whose digest matches `hmos/exporter.py`. It does not reach node-b. |
-| `install-a` | The disposable lab administrator runs the reviewed helper's preview and apply for node-a. Then node-a is complete. This simulates the documented handoff; it is not product assisted mode. |
+| `install-a` | The disposable lab administrator stages, verifies and runs the helper file for node-a's preview and apply. Then node-a is complete. |
 | `existing` | `subjects.manage()` in `existing` mode accepts node-a and refuses node-b, which has no exporter. Neither guest's owner, package, settings or exporter invocation changes. |
 | `preview-b` | `monitor preview` for node-b returns the administrator handoff. The disposable lab administrator runs the preview, which lists `node-exporter`; nothing is installed. |
 | `apply` | `apply --publish` stops for node-b's handoff. After the disposable lab administrator runs the helper, the rerun reports both subjects `ok` and prints the LAN URL. |
@@ -65,7 +66,7 @@ checkout's `monitor` by absolute path.
 | `outage-b` | With only node-b's tunnel stopped, node-b goes down while node-a stays up, and `status` reports exactly that. After a start, node-b recovers. No other unit restarts. |
 | `interval` | Scrape interval 10 s, then the same inventory reapplied, then 5 s again. Each change restarts only Prometheus and Grafana. Prometheus and the data source show the interval. A sample from before the change is still queryable. The pod, tunnels, credentials and exporters are unchanged. |
 | `drift` | `prometheus.yml` is backed up, then edited. `apply` and `status` refuse it. The file is restored from the backup and `status` is ok. |
-| `update-b` | `update-exporter` refuses node-a and returns node-b's administrator handoff. On node-b only, the `updates` URL changes to `file:///mnt/hmos/new`; the disposable administrator runs the update, and `apply` verifies it. A repeat changes and restarts nothing. node-a and its repository are untouched. |
+| `update-b` | `update-exporter` refuses node-a. On node-b only, switch `updates` to `file:///mnt/hmos/new`. For an upgrade and then a no-op, `--verify` must refuse before the handoff, then confirm that specific request after the administrator runs the staged preview and update. No controller reapply. The repeat must not restart the exporter. Node-a and its repository are untouched. |
 | `remove` | `monitor remove` stops for node-a and then node-b handoffs. After both helper removals, the final rerun finishes. Units, pod, listeners and LAN access are gone, and both guests are released. |
 
 Waits are bounded: 60 s for health and B's loss, 90 s for its recovery,
@@ -76,11 +77,17 @@ timeout, and each `monitor` call allows at most 30 minutes.
 
 - No shell text comes from site data. Guest commands are fixed argument
   lists. Validated names and addresses are quoted with `shlex.join`, as in
-  `subjects.py`. Guest scripts are constants in the module, sent on stdin.
+  `subjects.py`. Only unprivileged read-only checks use Python on stdin.
+- For each privileged guest operation, create `/root/hmos-SLUG` mode 0700
+  (refuse if present), install `exporter.py` or `lab-guest.py` from the
+  read-only medium as root:root mode 0644 and compare its SHA-256 with the
+  reviewed checkout. Run only the matching file with `python3 -I`, empty
+  stdin and the reviewed arguments. Remove only that file and the new
+  directory on success or failure. Stop on a staging or cleanup failure.
 - Lab-only privilege uses the disposable image's existing administrator
-  policy for both subject handoffs, node-b's repository switch and the
-  firewall changes `monitor` makes. Product code never streams a privileged
-  helper. No plain `sudo`, `-n` or `-S`, and no sudo policy is added.
+  policy for both subject handoffs and node-b's repository switch. The
+  controller's firewall changes use separate host-side approval. No plain
+  `sudo`, `-n` or `-S`, and no sudo policy is added.
 - The admin password is read from its file only for API checks and the
   browser, which gets it on stdin. Failure excerpts are redacted and
   truncated.

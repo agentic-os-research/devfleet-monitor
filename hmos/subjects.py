@@ -290,8 +290,12 @@ def _call(node, config, instance, action):
     return _result(node, action, _ssh(node, config, command, data, 300))
 
 
-def handoff(node, instance, action):
+def handoff(node, instance, action, request=None):
     """Exact instructions for running the helper locally on the named machine."""
+    if request is not None and (
+        action != "update-exporter" or not exporter.UPDATE_REQUEST.fullmatch(request)
+    ):
+        raise ValueError("invalid exporter update request")
     _, digest = _helper()
     host, folder = node["expected_host"], f"/root/hmos-{instance}"
     run = f"sudo -A python3 -I {folder}/exporter.py"
@@ -306,16 +310,25 @@ def handoff(node, instance, action):
             f"{run} preview {host} {instance}   # review the signed package changes"
         )
     if action != "preview":
+        suffix = f" {request}" if request else ""
         steps.append(
-            f"{run} {action} {host} {instance}   # exit 0 done, 3 refused, 1 failed"
+            f"{run} {action} {host} {instance}{suffix}   # exit 0 done, 3 refused, 1 failed"
         )
     steps.append(f"sudo -A rm {folder}/exporter.py && sudo -A rmdir {folder}")
     if action == "preview":
         steps.append("Review the preview; no controller-side change was made.")
-    else:
-        resume = "apply" if action == "update-exporter" else action
+    elif request:
         steps.append(
-            f"Rerun the controller {resume}; it verifies the result read-only over SSH."
+            "Rerun the same single-host controller command with "
+            "update-exporter --verify, not apply."
+        )
+    elif action == "update-exporter":
+        steps.append(
+            "Check the helper's package result and verify the installed version."
+        )
+    else:
+        steps.append(
+            f"Rerun the controller {action} with the original options and approvals."
         )
     lines = [
         f"On {host} (inventory label {node['label']}), as an administrator.",
@@ -357,7 +370,35 @@ def _validate(node, config, instance, action):
     _owned(os.lstat(config), config, 0o022)
 
 
-def manage(node, config, instance, action):
+def verify_update(node, config, instance, request):
+    """Match a successful administrator handoff to the live installed package."""
+    _validate(node, config, instance, "update-exporter")
+    if (
+        node["mode"] != "assisted"
+        or not isinstance(request, str)
+        or not exporter.UPDATE_REQUEST.fullmatch(request)
+    ):
+        raise ValueError("invalid pending exporter update")
+    status = _call(node, config, instance, "check")
+    receipt = status.get("update")
+    if not (
+        status.get("complete") is True
+        and status.get("owner") == instance
+        and status.get("last") == "update-exporter"
+        and isinstance(receipt, dict)
+        and receipt.get("request") == request
+        and type(receipt.get("changed")) is bool
+        and isinstance(status.get("nevra"), str)
+        and status["nevra"]
+        and receipt.get("nevra") == status["nevra"]
+    ):
+        raise RuntimeError(
+            f"{node['label']}: exporter update not verified; check the administrator handoff"
+        )
+    return receipt["changed"]
+
+
+def manage(node, config, instance, action, *, request=None):
     """Verify identity read-only, then observe or require an administrator handoff."""
     _validate(node, config, instance, action)
     mode = node["mode"]
@@ -379,7 +420,14 @@ def manage(node, config, instance, action):
                     f"{node['expected_host']}; missing collectors: {missing or 'none'}"
                 )
         return
-    done = _done(_call(node, config, instance, "check"), action)
-    if done:
+    status = _call(node, config, instance, "check")
+    if action == "update-exporter" and (
+        status.get("owner") != instance
+        or (status.get("complete") is not True and status.get("phase") != "updating")
+    ):
+        raise RuntimeError(
+            f"{node['label']}: update requires an owned, complete exporter"
+        )
+    if _done(status, action):
         return
-    raise HandoffRequired(handoff(node, instance, action))
+    raise HandoffRequired(handoff(node, instance, action, request))

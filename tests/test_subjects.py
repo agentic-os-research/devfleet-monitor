@@ -171,11 +171,16 @@ class Helper(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def helper(self, action, expected="machine-b", instance="lab", code=0):
+    def helper(
+        self, action, expected="machine-b", instance="lab", code=0, request=None
+    ):
         umask = os.umask(0o022)
         try:
             with mock.patch("sys.stdout") as out, mock.patch("sys.stderr"):
-                code_seen = exporter.main([action, expected, instance], self.host)
+                argv = [action, expected, instance]
+                if request is not None:
+                    argv.append(request)
+                code_seen = exporter.main(argv, self.host)
         finally:
             os.umask(umask)
         self.assertEqual(code_seen, code)
@@ -275,6 +280,30 @@ class Helper(unittest.TestCase):
         verbs = [c[1] for c in self.host.calls if c[0] == "/usr/bin/systemctl"]
         self.assertEqual(verbs.count("restart"), 1)
         self.assertEqual(self.helper("check")["last"], "update-exporter")
+
+    def test_update_receipt_only_after_verified_helper_success(self):
+        self.helper("apply")
+        self.host.tx = UPGRADE
+        request = "a" * 32
+        with mock.patch.object(
+            exporter, "verify_running", side_effect=RuntimeError("offline")
+        ):
+            self.helper("update-exporter", request=request, code=1)
+        self.assertFalse(self.helper("check").get("update"))
+        self.host.tx = None
+        self.helper("update-exporter", request=request)
+        receipt = self.helper("check")["update"]
+        self.assertEqual(receipt, {"request": request, "nevra": NEWER, "changed": True})
+        self.host.nevra = NEVRA  # Simulate an unrelated package change.
+        self.assertFalse(self.helper("update-exporter")["changed"])
+        self.assertFalse(self.helper("check").get("update"))
+
+    def test_only_updates_take_a_well_formed_request(self):
+        for action, request in (("apply", "a" * 32), ("update-exporter", "invalid")):
+            with self.subTest(action=action), mock.patch("sys.stderr"):
+                code = exporter.main([action, "machine-b", "lab", request], self.host)
+                self.assertEqual(code, 2)
+        self.assertEqual(self.host.calls, [])
 
     def test_transaction_guard(self):
         check = exporter.check_transaction

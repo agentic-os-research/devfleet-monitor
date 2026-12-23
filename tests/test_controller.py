@@ -32,7 +32,9 @@ monitor = module_from_spec(spec_from_loader("monitor_cli", LOADER))
 LOADER.exec_module(monitor)
 
 import hmos
-from hmos import controller, units
+from hmos import controller, exporter, units
+from hmos import subjects as real_subjects
+from tests.test_subjects import UPGRADE, FakeHost
 
 EXAMPLE = (ROOT / "examples/site.example.toml").read_text()
 REAL_SH, REAL_FETCH = controller.sh, controller.fetch
@@ -318,6 +320,7 @@ class Controller(unittest.TestCase):
         labels = [n["label"] for n in site["subjects"]]
         values = {"instance": "lab", "ssh_config": self.aliases, "approve_host": labels}
         values |= {"publish": False, "allow_linger": False, "cert_file": None}
+        values |= {"keep_exporters": False, "verify": False, "cancel": False}
         values |= {"key_file": None, "approve_server": True} | options
         out, err = io.StringIO(), io.StringIO()
         start = len(self.host.calls)
@@ -339,6 +342,36 @@ class Controller(unittest.TestCase):
             for c in self.new_calls
             if set(c) & set(changing) or c[-1].startswith(rule)
         ]
+
+    def managed_fleet(self):
+        """Use the real subject and exporter state machines, with no SSH or services."""
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        guests = {}
+        for node, mode in zip(
+            self.site["subjects"], ("manual", "assisted"), strict=True
+        ):
+            node["mode"] = mode
+            label, name = node["label"], node["expected_host"]
+            guests[label] = FakeHost(self.tmp / label, name)
+            exporter.run(guests[label], "apply", name, "lab")
+
+        def check(node, config, instance, action):
+            self.assertEqual(action, "check")
+            self.assertEqual(config, self.layout.ssh_config)
+            self.host.calls.append(["check", node["label"]])
+            return exporter.run(
+                guests[node["label"]], action, node["expected_host"], instance
+            )
+
+        self.enterContext(mock.patch.object(real_subjects, "_call", check))
+        self.enterContext(
+            mock.patch.object(real_subjects, "ssh_config", self.subjects.ssh_config)
+        )
+        self.enterContext(mock.patch.object(hmos, "subjects", real_subjects))
+        self.enterContext(
+            mock.patch.dict(sys.modules, {"hmos.subjects": real_subjects})
+        )
+        return guests
 
     def test_apply_private_then_noop_reapply(self):
         code, output = self.run_action("apply")
@@ -640,15 +673,96 @@ class Controller(unittest.TestCase):
 
         code, output = self.run_action("update-exporter", approve_host=["node-b"])
         self.assertEqual(code, 1, output)
-        self.assertIn("run remove with the applied alias file", output)
+        self.assertIn("remove --keep-exporters", output)
         self.assertEqual(self.mutations(), [])
 
         self.subjects.extra = ""
-        self.assertEqual(self.run_action("remove")[0], 0)
+        self.assertEqual(self.run_action("remove", keep_exporters=True)[0], 0)
         self.subjects.extra = "Host gateway2\n"
         code, output = self.run_action("apply")
         self.assertEqual(code, 0, output)
         self.assertIn("Host gateway2", self.layout.ssh_config.read_text())
+
+    def test_route_change_keeps_managed_exporters_and_full_removal_still_releases(self):
+        guests = self.managed_fleet()
+        self.assertEqual(self.run_action("apply", publish=True)[0], 0)
+        before = [guest.mutations() for guest in guests.values()]
+        code, out = self.run_action("remove", keep_exporters=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Kept exporters", out)
+        self.assertFalse(self.host.active)
+        self.assertFalse(any(self.host.rules.values()))
+        self.assertFalse(any(c[0] == "check" for c in self.new_calls))
+        self.assertFalse(self.layout.ssh_config.exists())
+        self.assertNotIn("ssh", self.manifest())
+        self.assertEqual(self.run_action("remove", keep_exporters=True)[0], 0)
+
+        self.site["subjects"][1]["expected_host"] = "another-host"
+        code, out = self.run_action("apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("retained", out)
+        self.assertFalse(self.new_calls)
+        self.site["subjects"][1]["expected_host"] = "machine-b"
+        self.subjects.extra = "Host gateway2\n"
+        code, out = self.run_action("apply", publish=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([g.mutations() for g in guests.values()], before)
+        self.assertTrue(all(g.active == "active" for g in guests.values()))
+        self.assertTrue(all(self.host.rules.values()))
+
+        for label, guest in guests.items():
+            code, out = self.run_action("remove")
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"Waiting for the handoff on {label}", out)
+            exporter.run(guest, "remove", guest.nodename, "lab")
+        self.assertEqual(self.run_action("remove")[0], 0)
+        self.assertTrue(all(exporter.load_state(g) is None for g in guests.values()))
+        self.assertTrue(
+            all(g.nevra and g.active == "inactive" for g in guests.values())
+        )
+
+    def test_interrupted_removal_cannot_switch_exporter_policy(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        self.host.stop_failure = True
+        self.assertEqual(self.run_action("remove", keep_exporters=True)[0], 1)
+        self.host.stop_failure = False
+        code, out = self.run_action("remove")
+        self.assertEqual(code, 1, out)
+        self.assertIn("--keep-exporters", out)
+        self.assertFalse(self.new_calls)
+        self.assertEqual(self.run_action("remove", keep_exporters=True)[0], 0)
+        self.assertFalse([c for c in self.new_calls if c[0] == "manage"])
+
+    def test_interrupted_replacement_pins_new_route_before_first_write(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        old = self.manifest()["ssh"]
+        self.assertEqual(self.run_action("remove", keep_exporters=True)[0], 0)
+        self.subjects.extra = "Host replacement\n"
+        write = controller.write
+
+        def interrupt(path, data, mode):
+            if path == self.layout.ssh_config:
+                raise OSError("interrupted SSH write")
+            write(path, data, mode)
+
+        with mock.patch.object(controller, "write", interrupt):
+            code, out = self.run_action("apply")
+        self.assertEqual(code, 1, out)
+        self.assertIn("interrupted SSH write", out)
+        journal = self.manifest()
+        self.assertNotEqual(journal["ssh"], old)
+        # A controller upgraded mid-replacement may still have the removed hash.
+        journal["ssh"] = old
+        self.layout.manifest.write_text(json.dumps(journal))
+        self.subjects.extra = "Host different\n"
+        self.assertEqual(self.run_action("apply")[0], 1)
+        self.assertFalse(self.new_calls)
+        self.subjects.extra = "Host replacement\n"
+        code, out = self.run_action("apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(
+            self.manifest()["ssh"], controller.digest(self.layout.ssh_config)
+        )
 
     def test_missing_ssh_hash_recovers_from_managed_file_journal(self):
         self.assertEqual(self.run_action("apply")[0], 0)
@@ -915,28 +1029,70 @@ class Controller(unittest.TestCase):
         self.assertIn("only Fedora 44 x86_64", output)
         self.assertEqual(self.host.calls, [])
 
-    def test_update_exporter_only_for_one_assisted_subject(self):
-        self.run_action("apply")
-        code, output = self.run_action("update-exporter", approve_host=["node-b"])
-        self.assertIn("updates need an assisted subject", output)
-        assisted = site_from(EXAMPLE.replace('"manual"', '"assisted"'))
-        self.run_action("remove")
-        self.run_action("apply", assisted)
-        code, output = self.run_action(
-            "update-exporter", assisted, approve_host=["node-b"]
+    def test_verify_update_requires_fresh_handoff_and_preserves_publication(self):
+        guest = self.managed_fleet()["node-b"]
+        self.assertEqual(self.run_action("apply", publish=True)[0], 0)
+        rules = {k: v.copy() for k, v in self.host.rules.items()}
+        active = self.host.active.copy()
+
+        def update(verify=False):
+            code, out = self.run_action(
+                "update-exporter", approve_host=["node-b"], verify=verify
+            )
+            self.assertEqual(self.host.rules, rules)
+            self.assertEqual(self.host.active, active)
+            self.assertEqual(self.mutations(), [])
+            self.assertNotIn(["check", "node-a"], self.new_calls)
+            return code, out
+
+        self.assertIn(
+            "updates need an assisted subject",
+            self.run_action("update-exporter", approve_host=["node-a"])[1],
         )
-        self.assertEqual(code, 0, output)
-        self.assertEqual(
-            [c for c in self.new_calls if c[0] == "manage"],
-            [["manage", "node-b", "update-exporter", "lab"]],
-        )
-        self.subjects.handoff.add("node-b")
-        code, output = self.run_action(
-            "update-exporter", assisted, approve_host=["node-b"]
-        )
-        self.assertEqual(code, 1)
-        self.assertIn("Waiting for the handoff", output)
-        self.assertNotIn("ok node-b", output)
+        self.assertEqual(update(verify=True)[0], 1)
+        for transaction, expected in (
+            (UPGRADE, "updated"),
+            (None, "no package change"),
+        ):
+            guest.tx = transaction
+            code, out = update()
+            self.assertEqual(code, 1, out)
+            self.assertIn("update-exporter --verify", out)
+            self.assertNotIn("rerun apply", out.lower())
+            request = self.manifest()["updates"]["node-b"]
+            self.assertIn(f"update-exporter machine-b lab {request}", out)
+            self.assertIn("pending exporter update", self.run_action("apply")[1])
+            self.assertEqual(self.host.rules, rules)
+            code, out = update(verify=True)
+            self.assertEqual(code, 1, out)
+            self.assertIn("not verified", out)
+            self.assertNotIn("ok node-b", out)
+            exporter.run(guest, "update-exporter", "machine-b", "lab", request)
+            with mock.patch.object(guest, "nevra", "node-exporter-1.0-1.fc44.x86_64"):
+                self.assertIn("not verified", update(verify=True)[1])
+            self.host.metrics["node-b"] = {"age": "60"}
+            self.assertEqual(update(verify=True)[0], 1)
+            self.host.metrics.clear()
+            code, out = update(verify=True)
+            self.assertEqual(code, 0, out)
+            self.assertIn(expected, out)
+            self.assertIn("ok node-b", out)
+            self.assertEqual(update(verify=True)[0], 1)
+
+    def test_cancel_update_does_not_contact_host_or_reuse_receipt(self):
+        guest = self.managed_fleet()["node-b"]
+        self.assertEqual(self.run_action("apply")[0], 0)
+        args = {"approve_host": ["node-b"]}
+        self.assertEqual(self.run_action("update-exporter", **args)[0], 1)
+        old = self.manifest()["updates"]["node-b"]
+        self.assertEqual(self.run_action("update-exporter", cancel=True, **args)[0], 0)
+        self.assertEqual(self.new_calls, [])
+        self.assertEqual(self.run_action("update-exporter", **args)[0], 1)
+        guest.tx = None
+        exporter.run(guest, "update-exporter", "machine-b", "lab", old)
+        code, out = self.run_action("update-exporter", verify=True, **args)
+        self.assertEqual(code, 1, out)
+        self.assertIn("not verified", out)
 
     def test_generated_certificate_names_server_and_loopback(self):
         self.run_action("apply")
@@ -1150,6 +1306,27 @@ class Cli(unittest.TestCase):
                 "exactly one",
             ),
             (["status", *live, "--publish"], "status does not take --publish"),
+            (["apply", *live, *approve, "--keep-exporters"], "does not take"),
+            (["remove", *live, *approve, "--verify"], "does not take"),
+            (
+                ["update-exporter", *live, *approve, "--verify", "--publish"],
+                "does not take",
+            ),
+            (
+                [
+                    "update-exporter",
+                    *live,
+                    *approve,
+                    "--verify",
+                    "--approve-host",
+                    "node-b",
+                ],
+                "exactly one",
+            ),
+            (
+                ["update-exporter", *live, *approve, "--verify", "--cancel"],
+                "not allowed",
+            ),
             (
                 ["preview", *live],
                 "preview requires --instance --ssh-config --approve-host",

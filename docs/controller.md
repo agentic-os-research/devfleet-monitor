@@ -20,9 +20,10 @@ monitor status          --inventory SITE --instance SLUG --ssh-config ALIASES
 monitor preview         --inventory SITE --instance SLUG --ssh-config ALIASES \
                         --approve-host LABEL
 monitor update-exporter --inventory SITE --instance SLUG --ssh-config ALIASES \
-                        --approve-server --approve-host LABEL
+                        --approve-server --approve-host LABEL [--verify|--cancel]
 monitor remove          --inventory SITE --instance SLUG --ssh-config ALIASES \
-                        --approve-server --approve-host LABEL [...] [--allow-linger]
+                        --approve-server --approve-host LABEL [...] [--allow-linger] \
+                        [--keep-exporters]
 ```
 
 | Flag | Meaning |
@@ -31,6 +32,8 @@ monitor remove          --inventory SITE --instance SLUG --ssh-config ALIASES \
 | `--ssh-config FILE` | Your dedicated alias file (see [subjects](subjects.md)). Read only by live actions; never `~/.ssh/config`, never in a dry run. |
 | `--approve-server` | Permits changes in your account on this machine. Required by `apply`, `update-exporter` and `remove`. |
 | `--approve-host LABEL` | Repeat once per subject: exactly every inventory label for `apply` and `remove`; exactly one `assisted` subject for `preview` and `update-exporter`. |
+| `--keep-exporters` | `remove` only. Take down the controller without contacting subjects or giving up managed exporters. Use for [route changes](#changing-routes). |
+| `--verify`, `--cancel` | `update-exporter` only. Verify one pending handoff or cancel its local record, never both. |
 | `--publish` | Allow the inventory's `allow_from` clients to reach Grafana on `address:port`, only once every subject is healthy. Without it, `apply` keeps (or returns) Grafana to loopback only, withdrawing an earlier rule first. |
 | `--allow-linger` | Needed when `startup = "boot"` and lingering is off; also lets `remove` turn off lingering that this instance turned on. Ignored for `login`. |
 | `--cert-file`, `--key-file` | Required together when `certificate = "supplied"`, refused otherwise. Both must be regular files owned by the controller user; the certificate must not be writable by other accounts and the private key must be owner-only. |
@@ -45,9 +48,28 @@ services. It shows the transaction at that point, not a reservation of the
 package versions. Review again if the repositories or installed packages
 change. `apply --dry-run` stays offline.
 
-Exit status: `0` success and every subject healthy; `1` refused, failed,
+Exit status: `0` success for the requested action; `1` refused, failed,
 unhealthy subject or a pending human handoff; `2` usage or inventory error.
 Errors name the conflicting file, unit, object, port or policy.
+
+## Updating one exporter
+
+1. Review the signed preview and obtain separate update approval for one
+   `assisted` subject. Run `update-exporter` with that label. It records
+   a pending request, prints the [administrator handoff](subjects.md#helper-contract)
+   and exits 1. Keep the request ID in the helper command.
+2. After the administrator completes the handoff, rerun the **same**
+   `update-exporter` command with `--verify`. It checks that subject's
+   ownership, health, request ID and installed version, then waits for a
+   fresh scrape. It distinguishes an upgrade from a verified no-op. It does
+   not reconfigure the controller, contact other subjects or change LAN access.
+3. If verification fails, review the host and retry `--verify`. An old
+   receipt or a healthy exporter alone is not confirmation. If abandoning
+   the request, use the same command with `--cancel`. This clears only the
+   local record; it neither contacts the host nor undoes a package change.
+
+`status` reports pending updates. While one is pending, `apply` refuses
+before changing anything. Do not use `apply` for update verification.
 
 ## What a live action needs
 
@@ -101,12 +123,14 @@ restarting with back-off up to five minutes, with no alternative route.
 ## Apply, in order
 
 1. Refuse before changes: unsupported platform, held lock, interrupted
-   removal, changed topology or SSH route, missing linger approval, missing tools or
-   images, invalid supplied certificate, any existing file at an owned path
-   without a matching recorded hash, a same-named Podman object, unit or
+   removal, pending update, changed topology or SSH route, missing linger
+   approval, missing tools or images, invalid supplied certificate, any
+   existing file at an owned path without a matching recorded hash, a
+   same-named Podman object, unit or
    unit-specific drop-in not owned by this instance, a port held by another
    process and, with `--publish`, any firewall conflict (below).
-2. Record the phase, then withdraw the LAN rule if not publishing.
+2. Record the phase and intended SSH configuration hash together, then
+   withdraw the LAN rule if not publishing.
 3. Install the SSH settings and run the subject side one host at a time.
    A `manual` or incomplete `assisted` subject's handoff, or an identity or
    exporter failure, stops the run before any later subject and before the
@@ -134,16 +158,33 @@ restarting with back-off up to five minutes, with no alternative route.
 A failed tunnel never stops the other tunnels. Checks that send the admin
 password never follow HTTP redirects.
 
+## Changing routes
+
 Reapplying an unchanged inventory changes nothing and restarts nothing.
 Changing only `[collection]` rewrites the Prometheus configuration and the
 data source and restarts those two containers. Changing anything else
 (subjects, aliases, ports, address, zone, certificate mode, startup) is a
 topology change. Keep the old inventory **and** alias file. If the generated
 SSH settings change, even under the same alias, `status` reports the change
-and `apply` and `update-exporter` refuse it. Run `remove` with the old
-inventory and alias file, then `apply` with the new ones. History and
-credentials survive. An interrupted `apply` resumes when rerun; an
-interrupted `remove` must be finished with `remove`.
+and `apply` and update verification refuse it.
+
+For a new route to the **same managed hosts**:
+
+1. Finish any pending update. With the old inventory, alias file and all
+   usual approvals, run `remove --keep-exporters`. The dashboard and
+   tunnels stop and LAN access is withdrawn. Exporters, subject ownership,
+   history and credentials survive. **Plain `remove` is for decommissioning.**
+2. Verify the new route and host keys independently. Reapply the same
+   instance with the new inventory and aliases, with fresh approvals and
+   `--publish` only if LAN access is still intended. Managed labels,
+   expected hosts, platforms and modes must match the retained set.
+3. To abandon the change, reapply the original configuration. If a new
+   `apply` already started, first finish it or use `remove --keep-exporters`
+   with its recorded inputs. To decommission retained exporters, reapply
+   before doing a full removal.
+
+After interruption, retry with the same inputs and removal choice. The
+recorded route is pinned even if writing the SSH file was interrupted.
 
 ## Firewall policy checked before publishing
 
@@ -219,12 +260,17 @@ generated from `--ssh-config` differ from those applied (use the same
 alias file and routes). It then withdraws LAN access, stops and deletes
 only the unit files recorded in the manifest after every owned service and
 Podman workload is confirmed stopped, runs the subject side one host at a
-time (a handoff stops it; rerun `remove` afterwards), deletes
+time unless `--keep-exporters` was chosen (a handoff stops it; rerun
+`remove` afterwards), deletes
 the remaining owned files, and restores lingering only with
 `--allow-linger` when this instance turned it on and no other boot
 instance needs it. It keeps the history volumes,
-Podman secrets, password, key and certificate. A purge is a separate
-operator decision. Back up anything you need, confirm that the instance
+Podman secrets, password, key and certificate. Full removal restores
+managed subject settings but **leaves the RPM installed and unowned**.
+The helper will not adopt it on another `apply`. Use `existing` only for
+an independently configured, running loopback exporter. Otherwise have the
+administrator review the package before a new installation. A purge is
+a separate operator decision. Back up anything you need, confirm that the instance
 is removed and check each volume and secret's ownership label before
 removing individual resources. Never delete the shared state root.
 

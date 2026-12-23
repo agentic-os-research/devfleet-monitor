@@ -264,6 +264,25 @@ class Inputs(unittest.TestCase):
                 artifacts.fetch(lambda *a, **k: calls.append(a), Path(tmp), False)
             self.assertEqual(calls, [])
 
+    def test_media_includes_the_reviewed_scripts_outside_package_repositories(self):
+        from hmos import lab_verify
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for nevra in artifacts.RPMS.values():
+                (work / f"{nevra}.rpm").write_bytes(b"synthetic")
+            with (
+                mock.patch.object(artifacts, "rpm_db"),
+                mock.patch.object(artifacts, "verify_rpm"),
+            ):
+                artifacts.build_media(mock.Mock(), work, work)
+            self.assertEqual(
+                (work / "media/exporter.py").read_bytes(), subjects.HELPER.read_bytes()
+            )
+            self.assertEqual(
+                (work / "media/lab-guest.py").read_bytes(), lab_verify.GUEST.encode()
+            )
+
 
 class Lifecycle(unittest.TestCase):
     def setUp(self):

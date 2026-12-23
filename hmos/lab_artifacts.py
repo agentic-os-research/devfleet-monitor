@@ -187,11 +187,15 @@ def verify_rpm(run, defines, path, nevra):
 
 
 def build_media(run, folder, work):
-    """Verified copies in base/, empty/ and new/ repositories on one ISO9660 medium."""
+    """Verified repositories and the reviewed lab scripts on read-only media."""
+    from . import lab_verify, subjects
+
     defines = rpm_db(run, work)
     tree = work / "media"
     for name in REPO_DIRS:
         (tree / name).mkdir(parents=True, mode=0o755)
+    (tree / "exporter.py").write_bytes(subjects._helper()[0])
+    (tree / "lab-guest.py").write_bytes(lab_verify.GUEST.encode())
     for kind, nevra in RPMS.items():
         copy = tree / kind / f"{nevra}.rpm"
         shutil.copyfile(folder / f"{nevra}.rpm", copy)

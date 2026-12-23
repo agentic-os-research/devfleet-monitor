@@ -94,11 +94,13 @@ service state on removal, not downgrading the exporter RPM.** Keep the
 installed package. Archive redacted results by revision. Never run
 privileged jobs on untrusted contributions.
 
-**Live result: 22/22 passed, followed by successful teardown.** Tested code:
+**Historical live result: 22/22 passed, followed by successful teardown.** Tested code:
 `537278ba9a15d7f19b12e1153aab87298d133961`. Fedora 44 x86_64 controller,
 QEMU 10.2.2, libvirt 12.0.0, Podman 5.8.11, firewalld 2.4.4, enforcing
 SELinux and two fresh Fedora Cloud Base Generic 44-1.7 guests. The
-[verification protocol](docs/lab-verification.md) describes each check.
+[verification protocol](docs/lab-verification.md) now requires digest-checked
+files on both guests and a fresh update receipt. Those changes and
+controller-only route replacement have not had live acceptance.
 
 | Area | Observed result |
 | --- | --- |

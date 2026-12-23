@@ -45,8 +45,8 @@ REQUIRED = (
 WAIT = {"grafana": 180, "subjects": 300, "poll": 5}
 CREDENTIAL_LIMIT = 1 << 20
 ROUTE_CHANGED = (
-    "SSH settings or routes changed: run remove with the applied alias file "
-    "before applying the new route"
+    "SSH settings or routes changed: run remove --keep-exporters with the "
+    "applied alias file before applying the new route to the same hosts"
 )
 
 
@@ -337,10 +337,18 @@ class Controller:
 
     def recorded_ssh(self):
         """Applied SSH hash, with recovery from the managed-file journal."""
-        if self.m.get("ssh"):
-            return self.m["ssh"]
         recorded = self.m.get("files", {}).get(str(self.layout.ssh_config), [])
-        return recorded[0] if recorded else None
+        # Older interrupted replacements can still carry the removed route's hash.
+        if self.m["phase"] == "applying" and len(recorded) == 2 and recorded[1] is None:
+            return recorded[0]
+        return self.m.get("ssh") or (recorded[0] if recorded else None)
+
+    def managed_subjects(self):
+        return {
+            node["label"]: [node["expected_host"], node["platform"], node["mode"]]
+            for node in self.nodes
+            if node["mode"] != "existing"
+        }
 
     def ssh_text(self):
         return self.subjects.ssh_config(self.site, self.opts.ssh_config.absolute())
@@ -825,20 +833,34 @@ class Controller:
             self.m = self.m or {"format": 1, **new, "firewall": None, "linger": None}
             if self.m["phase"] == "removing":
                 raise Refused("an interrupted remove must finish first: run remove")
+            if self.m.get("updates"):
+                raise Refused(
+                    f"pending exporter update for {', '.join(self.m['updates'])}: "
+                    "use update-exporter --verify or --cancel before apply"
+                )
+            if (
+                "retained_subjects" in self.m
+                and self.m["retained_subjects"] != self.managed_subjects()
+            ):
+                raise Refused(
+                    "retained exporters require the same managed labels, hosts, "
+                    "platforms and modes; reapply the original inventory first"
+                )
             active = self.m["phase"] not in ("new", "removed")
             if active and self.m["topology"] != topology(self.site):
                 raise Refused(
-                    "topology changed: run remove with the applied inventory first "
-                    "(history and credentials are kept)"
+                    "topology changed: run remove with the applied inventory first; "
+                    "use --keep-exporters when reconfiguring the same managed hosts"
                 )
             ssh = self.ssh_text()
+            wanted_ssh = sha(ssh.encode())
             recorded_ssh = self.recorded_ssh()
             if active and self.m["phase"] == "applied" and not recorded_ssh:
                 raise Refused(
                     "the applied instance lacks a recorded SSH configuration; "
                     "restore its manifest from backup or remove it by hand"
                 )
-            if active and recorded_ssh and sha(ssh.encode()) != recorded_ssh:
+            if active and recorded_ssh and wanted_ssh != recorded_ssh:
                 raise Refused(ROUTE_CHANGED)
             boot = self.server["startup"] == "boot"
             if boot and not lingering() and not self.opts.allow_linger:
@@ -847,14 +869,21 @@ class Controller:
             self.preflight(files, publish)
             L.state.mkdir(mode=0o700, exist_ok=True)
             os.chmod(L.state, 0o700)
-            self.m.update(phase="applying", topology=topology(self.site))
-            self.m["startup"] = self.server["startup"]
+            self.m.pop("retained_subjects", None)
+            self.m.update(
+                phase="applying",
+                topology=topology(self.site),
+                startup=self.server["startup"],
+                ssh=wanted_ssh,
+            )
             self.save()
             if not publish:
                 self.close_firewall()
             changed = self.converge({L.ssh_config: files[L.ssh_config]}, prune=False)
-            self.m["ssh"] = digest(L.ssh_config)
-            self.save()
+            if digest(L.ssh_config) != wanted_ssh:
+                raise Refused(
+                    "installed SSH configuration does not match the approved route"
+                )
             pending = self.manage("apply", self.nodes)
             if pending:
                 return self.waiting(pending, "apply")
@@ -892,6 +921,10 @@ class Controller:
         L = self.layout
         self.recorded(applied=False)
         problems = [f"phase {self.m['phase']}"] * (self.m["phase"] != "applied")
+        for label in self.m.get("updates", {}):
+            problems.append(
+                f"{label}: pending exporter update; use update-exporter --verify"
+            )
         recorded = self.m.get("firewall")
         ssh = self.ssh_text()
         recorded_ssh = self.recorded_ssh()
@@ -904,7 +937,7 @@ class Controller:
         if ssh_changed:
             problems.append(
                 "SSH settings or routes differ from the applied instance; "
-                "remove it before applying the new route"
+                "remove it before applying the new route (remove --keep-exporters)"
             )
         files = self.files(bool(recorded), ssh)
         for path in sorted({*map(str, files), *self.m["files"]}):
@@ -964,21 +997,69 @@ class Controller:
         label = node["label"]
         with locked(L.root):
             self.recorded()
+            updates = self.m.setdefault("updates", {})
+            if self.opts.verify or self.opts.cancel:
+                if label not in updates:
+                    raise Refused(f"{label}: no pending exporter update")
+                if self.opts.cancel:
+                    del updates[label]
+                    self.save()
+                    print(
+                        f"{label}: handoff cancelled locally; no package changes undone"
+                    )
+                    return 0
+            elif label in updates:
+                raise Refused(
+                    f"{label}: update already pending; use --verify or --cancel"
+                )
             installed = digest(L.ssh_config)
-            if installed not in self.m["files"].get(str(L.ssh_config), []):
+            if not installed or installed not in self.m["files"].get(
+                str(L.ssh_config), []
+            ):
                 raise Refused(f"{L.ssh_config} changed outside this tool")
-            if installed != sha(self.ssh_text().encode()):
+            if installed != self.recorded_ssh() or installed != sha(
+                self.ssh_text().encode()
+            ):
                 raise Refused(ROUTE_CHANGED)
-            pending = self.manage("update-exporter", [node])
-            if pending:
-                return self.waiting(pending, "apply")
+            if not self.opts.verify:
+                request = secrets.token_hex(16)
+                try:
+                    self.subjects.manage(
+                        node,
+                        L.ssh_config,
+                        L.instance,
+                        "update-exporter",
+                        request=request,
+                    )
+                except self.subjects.HandoffRequired as needed:
+                    updates[label] = request
+                    self.save()
+                    print(needed)
+                    return self.waiting([label], "update-exporter --verify")
+                raise Refused(f"{label}: missing administrator handoff")
+            changed = self.subjects.verify_update(
+                node, L.ssh_config, L.instance, updates[label]
+            )
             report = self.wait_health([label], since=time.time())
+            if not report[label]:
+                del updates[label]
+                self.save()
+                print(
+                    f"{label}: {'exporter updated' if changed else 'no package change'}"
+                )
         return self.report(report, [])
 
     def remove(self):
-        L = self.layout
+        L, keep = self.layout, self.opts.keep_exporters
         with locked(L.root):
             self.recorded(applied=False)
+            if self.m["phase"] in ("removing", "removed") and keep != (
+                "retained_subjects" in self.m
+            ):
+                raise Refused(
+                    "repeat remove with the original --keep-exporters choice; "
+                    "reapply before changing the removal policy"
+                )
             if self.m["phase"] != "removed":
                 self.drift(self.m["files"])
                 text = self.ssh_text()
@@ -993,7 +1074,9 @@ class Controller:
                         "SSH settings or routes differ from the applied instance; "
                         "use the alias file that was applied"
                     )
-                self.m["phase"] = "removing"
+                self.m.update(phase="removing", ssh=recorded_ssh)
+                if keep:
+                    self.m["retained_subjects"] = self.managed_subjects()
                 self.save()
                 self.close_firewall()
                 named = {
@@ -1032,10 +1115,11 @@ class Controller:
                     for path in named.values():
                         self.delete(path)
                     systemctl("daemon-reload")
-                self.converge({L.ssh_config: (text, units.PRIVATE)}, prune=False)
-                pending = self.manage("remove", self.nodes)
-                if pending:
-                    return self.waiting(pending, "remove")
+                if not keep:
+                    self.converge({L.ssh_config: (text, units.PRIVATE)}, prune=False)
+                    pending = self.manage("remove", self.nodes)
+                    if pending:
+                        return self.waiting(pending, "remove")
                 for path in list(self.m["files"]):
                     self.delete(Path(path))
                 for top in (L.prometheus, L.provisioning):
@@ -1043,16 +1127,23 @@ class Controller:
                         with contextlib.suppress(OSError):
                             directory.rmdir()
                 self.m["phase"] = "removed"
+                self.m.pop("ssh", None)
+                self.m.pop("updates", None)
                 self.save()
             if self.m.get("linger") == "enabled":
                 if not self.opts.allow_linger or self.linger_needed():
                     print("! lingering stays enabled; once no instance needs it, rerun")
-                    print("  remove with --allow-linger to restore it")
+                    choice = " --keep-exporters" if keep else ""
+                    print(f"  remove{choice} with --allow-linger to restore it")
                 else:
                     sh("loginctl", "disable-linger")
                     self.m["linger"] = None
                     self.save()
                     print("- lingering disabled (it was enabled by this instance)")
+        if keep:
+            print(
+                "Kept exporters and ownership on the subjects; no subjects contacted."
+            )
         print(f"Removed {L.prefix}. Kept history volumes {', '.join(L.volumes)},")
         print(
             f"Podman secrets {', '.join(L.podman_secrets)} and credentials in {L.state}"

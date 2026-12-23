@@ -85,6 +85,7 @@ class World:
         self.installed = {"node-a": False, "node-b": False}
         self.nevra = {"node-a": OLD, "node-b": OLD}
         self.last = {"node-a": None, "node-b": None}
+        self.request_count, self.receipt = 0, None
         self.exporter = {"node-a": "", "node-b": ""}
         self.repo = {"node-a": "empty", "node-b": "empty"}
         self.invocation = {}
@@ -259,19 +260,31 @@ class FakeLab(lab_verify.Lab):
                     code=1,
                     stderr="monitor: error: node-a is manual; updates need an assisted subject\n",
                 )
-            text = subjects.handoff(self.nodes["node-b"], "lab1", "update-exporter")
+            manifest = self.manifest()
+            if "--verify" in flags:
+                request = self.update_request("node-b")
+                if not w.receipt or w.receipt[0] != request:
+                    return done(code=1, stderr="node-b: exporter update not verified")
+                del manifest["updates"]["node-b"]
+                controller.write(L.manifest, json.dumps(manifest).encode(), 0o600)
+                outcome = "exporter updated" if w.receipt[1] else "no package change"
+                return done(f"node-b: {outcome}\nok node-b\n")
+            w.request_count += 1
+            request = f"{w.request_count:032x}"
+            manifest["updates"] = {"node-b": request}
+            controller.write(L.manifest, json.dumps(manifest).encode(), 0o600)
+            text = subjects.handoff(
+                self.nodes["node-b"], "lab1", "update-exporter", request
+            )
             return done(code=1, stderr=f"monitor: error: {text}\n")
         if action == "remove":
             assert "--publish" not in flags
             w.remove_units()
-            if w.installed["node-a"]:
-                return done(
-                    "! Waiting for the handoff on node-a; afterwards rerun remove.\n", 1
-                )
-            if w.installed["node-b"]:
-                return done(
-                    "! Waiting for the handoff on node-b; afterwards rerun remove.\n", 1
-                )
+            for label, installed in w.installed.items():
+                if installed:
+                    text = subjects.handoff(self.nodes[label], "lab1", "remove")
+                    wait = f"! Waiting for the handoff on {label}; afterwards rerun remove."
+                    return done(f"{text}\n{wait}\n", 1)
             for path in (L.ssh_config, prom):
                 path.unlink(missing_ok=True)
             L.prometheus.rmdir()
@@ -354,6 +367,11 @@ class FakeLab(lab_verify.Lab):
         w.guest_calls.append([label, "helper", action, sudo])
         assert sudo == (action != "check")
         if action == "preview":
+            if w.installed[label]:
+                return {
+                    "ok": True,
+                    "transaction": [NEW] if w.nevra[label] != NEW else [],
+                }
             return {"ok": True, "transaction": [OLD]}
         if action in ("apply", "remove"):
             w.installed[label] = action == "apply"
@@ -362,6 +380,7 @@ class FakeLab(lab_verify.Lab):
             return {"ok": True}
         if action == "update-exporter":
             changed = w.repo[label] == "new" and w.nevra[label] != NEW
+            w.receipt = self.update_request(label), changed
             if changed:
                 w.nevra[label], w.exporter[label] = NEW, "b-2"
             w.last[label] = action
@@ -469,6 +488,7 @@ class LabTest(unittest.TestCase):
         self.write("ssh.conf", self.ssh_conf())
         self.world = World(self.root, self.home)
         FakeLab.world = self.world
+        self.real_lab = lab_verify.Lab
         patcher = mock.patch.object(lab_verify, "Lab", FakeLab)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -507,6 +527,50 @@ class LabTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "hmos.repo"):
             lab.repos("node-a", facts, "empty")
 
+    def test_staged_helper_runs_checked_file_and_cleans_up_on_failure(self):
+        lab = self.real_lab(self.root)
+        target = "/root/hmos-lab1/exporter.py"
+        digest = subjects._helper()[1]
+        calls = []
+
+        def ssh(node, config, argv, stdin, timeout):
+            self.assertEqual(argv[:3], ["/usr/bin/sudo", "-A", "--"])
+            self.assertEqual(stdin, b"")
+            tool, args = Path(argv[3]).name, argv[4:]
+            calls.append(tool)
+            output = b""
+            if tool == "install":
+                self.assertEqual(args[-2:], ["/mnt/hmos/exporter.py", target])
+            elif tool == "sha256sum":
+                self.assertEqual(args[-1], target)
+                output = f"{digest}  {target}\n".encode()
+            elif tool == "python3":
+                self.assertEqual(args, ["-I", target, "apply", "node-b", "lab1"])
+                output = b'HMOS-RESULT {"ok":true}\n'
+            elif tool == "rm":
+                self.assertEqual(args[-1], target)
+            return subprocess.CompletedProcess(argv, int(tool == fail), output, b"")
+
+        with mock.patch.object(subjects, "_ssh", ssh):
+            fail = None
+            lab.helper("node-b", "apply", sudo=True)
+            self.assertEqual(
+                calls, ["mkdir", "install", "sha256sum", "python3", "rm", "rmdir"]
+            )
+            for fail in ("mkdir", "install", "python3", "bad digest"):
+                with self.subTest(fail=fail):
+                    calls.clear()
+                    if fail == "bad digest":
+                        digest = "0" * 64
+                    with self.assertRaises(RuntimeError):
+                        lab.helper("node-b", "apply", sudo=True)
+                    if fail == "mkdir":
+                        self.assertEqual(calls, ["mkdir"])
+                    else:
+                        self.assertEqual(calls[-2:], ["rm", "rmdir"])
+                    if fail != "python3":
+                        self.assertNotIn("python3", calls)
+
     def test_full_run_passes_each_step_then_remove_purges(self):
         output, error = self.call(lab_verify.verify)
         self.assertIsNone(error, output)
@@ -535,7 +599,9 @@ class LabTest(unittest.TestCase):
                     lab_verify.MEDIA + "new",
                     True,
                 ],
+                ["node-b", "helper", "preview", True],
                 ["node-b", "helper", "update-exporter", True],
+                ["node-b", "helper", "preview", True],
                 ["node-b", "helper", "update-exporter", True],
                 ["node-a", "helper", "remove", True],
                 ["node-b", "helper", "remove", True],

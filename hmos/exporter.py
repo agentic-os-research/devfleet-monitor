@@ -4,8 +4,9 @@
 Copy this single file to the machine, check its digest and run it locally:
 
   python3 -I exporter.py check EXPECTED_HOST INSTANCE         (read-only)
-  sudo python3 -I exporter.py preview EXPECTED_HOST INSTANCE  (no package change)
-  sudo python3 -I exporter.py apply|remove|update-exporter EXPECTED_HOST INSTANCE
+  sudo -A python3 -I exporter.py preview EXPECTED_HOST INSTANCE  (no package change)
+  sudo -A python3 -I exporter.py apply|remove EXPECTED_HOST INSTANCE
+  sudo -A python3 -I exporter.py update-exporter EXPECTED_HOST INSTANCE [REQUEST]
 
 The last stdout line is "HMOS-RESULT <json>". Exit status: 0 done,
 2 usage, 3 refused before an unsafe change, 1 other failure.
@@ -27,6 +28,7 @@ from pathlib import Path
 
 ACTIONS = ("check", "preview", "apply", "remove", "update-exporter")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}")
+UPDATE_REQUEST = re.compile(r"[0-9a-f]{32}")
 UNIT = "prometheus-node-exporter.service"
 UNIT_PATH = "/usr/lib/systemd/system/" + UNIT
 BINARY = "/usr/bin/prometheus-node-exporter"
@@ -522,6 +524,7 @@ def apply(host, expected, instance, state):
     elif changed:
         call(host, "/usr/bin/systemctl", "restart", UNIT)
     state["last"] = "apply"
+    state.pop("update", None)
     save_state(host, state)
     return {
         "changed": changed,
@@ -564,7 +567,7 @@ def remove(host, expected, instance, state):
     return {"changed": True, "residue": [state.get("nevra", "package not recorded")]}
 
 
-def update(host, expected, instance, state):
+def update(host, expected, instance, state, request=None):
     """Exporter-only upgrade of an installation this helper owns."""
     if state is None or state["phase"] not in ("active", "updating"):
         raise Refused(
@@ -584,13 +587,17 @@ def update(host, expected, instance, state):
     found = package(host)
     if not found or found[0] != state["package"]:
         raise RuntimeError("the owned exporter package is no longer installed")
+    # A retry after replay may have an empty preview but still finish the upgrade.
+    changed = state["phase"] == "updating" and found[1] != state["nevra"]
+    if changes and not changed:
+        raise RuntimeError("exporter upgrade did not change the installed version")
+    running = verify_running(host, expected)
     state.update(phase="active", last="update-exporter", nevra=found[1])
+    state.pop("update", None)
+    if request is not None:
+        state["update"] = {"request": request, "nevra": found[1], "changed": changed}
     save_state(host, state)
-    return {
-        "changed": bool(changes),
-        "nevra": state["nevra"],
-        **verify_running(host, expected),
-    }
+    return {"changed": changed, "nevra": state["nevra"], **running}
 
 
 def check(host, expected, instance):
@@ -599,6 +606,7 @@ def check(host, expected, instance):
     found = package(host)
     report = {"owner": state and state["instance"], "phase": state and state["phase"]}
     report |= {"last": state and state.get("last"), "nevra": found and found[1]}
+    report["update"] = state and state.get("update")
     report["config_ok"] = bool(state) and digest(read(host, DEFAULTS)) == digest(
         desired(instance)
     )
@@ -630,7 +638,7 @@ def trusted_script(host):
             raise Refused(f"{path} must be owned by root and not writable by others")
 
 
-def run(host, action, expected, instance):
+def run(host, action, expected, instance, request=None):
     identify(host, expected)
     if action == "check":
         return check(host, expected, instance)
@@ -654,16 +662,20 @@ def run(host, action, expected, instance):
             if host.path(PRIVATE + "/transaction").exists():
                 shutil.rmtree(host.path(PRIVATE + "/transaction"))
             return {"changed": False, "transaction": changes}
-        step = {"apply": apply, "remove": remove, "update-exporter": update}[action]
+        if action == "update-exporter":
+            return update(host, expected, instance, state, request)
+        step = {"apply": apply, "remove": remove}[action]
         return step(host, expected, instance, state)
 
 
 def main(argv=None, host=None):
     argv = sys.argv[1:] if argv is None else argv
     if (
-        len(argv) != 3
+        len(argv) not in (3, 4)
         or argv[0] not in ACTIONS
-        or not all(map(NAME.fullmatch, argv[1:]))
+        or not all(map(NAME.fullmatch, argv[1:3]))
+        or len(argv) == 4
+        and (argv[0] != "update-exporter" or not UPDATE_REQUEST.fullmatch(argv[3]))
     ):
         print(__doc__, file=sys.stderr)
         return 2

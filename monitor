@@ -184,7 +184,14 @@ def flags(parser, args):
     live = [
         f"--{key.replace('_', '-')}"
         for key in ("ssh_config", "approve_server", "approve_host", "publish")
-        + ("allow_linger", "cert_file", "key_file")
+        + (
+            "allow_linger",
+            "cert_file",
+            "key_file",
+            "keep_exporters",
+            "verify",
+            "cancel",
+        )
         if getattr(args, key)
     ]
     action = args.action
@@ -211,16 +218,32 @@ def flags(parser, args):
         approve = " --approve-server" * server + " --approve-host" * hosts
         parser.error(f"{action} requires --instance --ssh-config{approve}")
     allowed = {
+        "apply": {
+            "--ssh-config",
+            "--approve-server",
+            "--approve-host",
+            "--publish",
+            "--allow-linger",
+            "--cert-file",
+            "--key-file",
+        },
         "status": {"--ssh-config"},
         "preview": {"--ssh-config", "--approve-host"},
-        "update-exporter": {"--ssh-config", "--approve-server", "--approve-host"},
+        "update-exporter": {
+            "--ssh-config",
+            "--approve-server",
+            "--approve-host",
+            "--verify",
+            "--cancel",
+        },
         "remove": {
             "--ssh-config",
             "--approve-server",
             "--approve-host",
             "--allow-linger",
+            "--keep-exporters",
         },
-    }.get(action, set(live))
+    }[action]
     if set(live) - allowed:
         parser.error(f"{action} does not take {', '.join(sorted(set(live) - allowed))}")
 
@@ -267,6 +290,22 @@ def main():
     parser.add_argument("--approve-host", action="append", default=[], metavar="LABEL")
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--allow-linger", action="store_true")
+    parser.add_argument(
+        "--keep-exporters",
+        action="store_true",
+        help="remove only the controller; keep managed exporters for reconfiguration",
+    )
+    update = parser.add_mutually_exclusive_group()
+    update.add_argument(
+        "--verify",
+        action="store_true",
+        help="verify one pending update-exporter handoff without reapplying the controller",
+    )
+    update.add_argument(
+        "--cancel",
+        action="store_true",
+        help="forget one pending update-exporter handoff; does not undo a package change",
+    )
     parser.add_argument("--cert-file", type=Path, metavar="FILE")
     parser.add_argument("--key-file", type=Path, metavar="FILE")
     args = parser.parse_args()

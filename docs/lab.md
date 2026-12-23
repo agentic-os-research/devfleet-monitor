@@ -4,7 +4,8 @@
 the [acceptance gate](../ROADMAP.md#minimal-acceptance-lab):
 exactly **two transient QEMU/KVM guests** on `qemu:///system`, with this
 Fedora 44 x86_64 machine as the monitoring server. There is no controller VM.
-**Fedora 44: passed on the recorded revision.** Offline tests are not a substitute for the
+**The recorded Fedora 44 pass predates staged handoffs and update receipts.**
+Offline tests are not a substitute for the
 [22 acceptance steps](lab-verification.md). A successful `verify` must
 still be followed by `down`; capture its outcome separately.
 
@@ -45,7 +46,7 @@ processors. This does not reserve processors or restrict unrelated services.
 | `--controller-removed` | You removed the lab's monitoring instance by hand after the verifier's removal failed. |
 
 Exit status `0` success, `1` refused or failed, `2` usage, `130` interrupted.
-Run as your normal account with `SUDO_ASKPASS` set; the runner only ever uses
+Run as your normal account with `SUDO_ASKPASS` set; the host launcher uses
 `sudo -A -- COMMAND` with a fixed allowlist (`virsh`, `firewall-cmd`,
 `install`, `mkdir`, `rm`, `rmdir`, `qemu-img`). It never uses plain, `-S` or
 `-n` sudo and never runs the controller as root.
@@ -124,6 +125,13 @@ independent console observation. `hmos.repo` defines only `fedora` (`file:///mnt
 `updates` (`file:///mnt/hmos/empty`), both `gpgcheck=1` with the Fedora 44
 key; other repository files are renamed `*.hmos-disabled`. The medium also
 holds `file:///mnt/hmos/new`, so DNF5 works disconnected.
+
+Keep the same reviewed checkout for `up`, `verify` and `down`. The medium
+also carries `exporter.py` and the lab repository-switch script, outside
+the RPM repositories. The guest administrator stages each in a new
+root-owned directory and verifies its digest before running it. A stale
+medium or existing staging directory stops verification; do not replace
+or reuse it. See [the verification protocol](lab-verification.md#safety-rules).
 
 ## Verifier contract
 

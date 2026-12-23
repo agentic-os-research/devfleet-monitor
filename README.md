@@ -113,7 +113,9 @@ a powered-off machine. Prometheus has no backfill when the server sleeps.
 2. Follow the [controller runbook](docs/controller.md) on the monitoring
    server. Review the package, certificate, port, service and firewall
    changes. Start privately and check one machine first. Do not copy
-   example addresses into an actual firewall.
+   example addresses into an actual firewall. When
+   [changing routes](docs/controller.md#changing-routes) to the same managed
+   hosts, use `remove --keep-exporters` rather than decommissioning them.
 3. Confirm both the expected metrics and the dashboard's access controls.
    Keep monitoring credentials, TLS keys, local state and logs outside Git.
    Monitoring itself does not require a model service.

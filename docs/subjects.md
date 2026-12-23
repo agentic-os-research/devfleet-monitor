@@ -91,7 +91,8 @@ OpenSSH's compiled-in algorithms apply. For a jump, OpenSSH passes the same
 - `node`: one validated inventory subject.
 - `config`: the absolute generated file.
 - `instance`: a slug without `/`. The helper records it as the owner.
-- `action`: `apply`, `remove` or `update-exporter`. There is also an
+- `action`: `apply`, `remove` or `update-exporter`. The controller passes
+  a request ID for an exporter update. There is also an
   optional `preview`: for an `assisted` subject it returns the administrator
   handoff for printing the package transaction without changing packages.
 
@@ -121,8 +122,13 @@ user. A mismatch stops before any change.
 | Mode | `apply` | `remove` | `update-exporter` |
 | --- | --- | --- | --- |
 | `existing` | Read-only check of a loopback-only exporter, identity and required collectors; reports missing collectors. | No contact; the controller drops only its forward and target. | Refused (`ValueError`). |
-| `manual` | Return if already complete. Otherwise raise `HandoffRequired`. | Return when the helper no longer records ownership. Otherwise hand off. | Always hand off. Then verify with `apply`. |
-| `assisted` | Return if already complete. Otherwise use the same administrator handoff as `manual`. | Return when ownership is gone; otherwise hand off. | Always hand off. Then verify with `apply`. |
+| `manual` | Return if already complete. Otherwise raise `HandoffRequired`. | Return when the helper no longer records ownership. Otherwise hand off. | Administrator runs and verifies locally; no controller update command for this mode. |
+| `assisted` | Return if already complete. Otherwise use the same administrator handoff as `manual`. | Return when ownership is gone; otherwise hand off. | Hand off one request, then run `update-exporter --verify` for that label. |
+
+For a route change to the same managed hosts, use
+[`remove --keep-exporters`](controller.md#changing-routes). That path does
+not call `manage()` on any subject. Plain removal releases ownership and
+leaves the installed package behind.
 
 Privileged streaming is deliberately disabled. A sudoers entry for this
 shape would authorize arbitrary Python supplied on stdin, not only the
@@ -157,12 +163,14 @@ sudo -A rm /root/hmos-INSTANCE/exporter.py && sudo -A rmdir /root/hmos-INSTANCE
   existing root shell. Never add a sudo rule for this.
 - When run as root from a file, the helper refuses a file or directory that
   is not root-owned or is writable by others.
-- The lab simulates the administrator handoff on both guests and reruns
-  the controller to verify completion.
+- Omit the preview for removal. For a controller-requested update append
+  the supplied request ID after `INSTANCE` on the **update command only**.
+  Do not omit or reuse it.
 
-**Manual updates** always hand off: a previous update never counts as done.
-After the operator reports completion, the controller verifies with `apply`,
-which is read-only when the installation is already complete.
+**Controller-requested updates** always hand off. The administrator runs
+the checked file, then the operator follows the
+[single-host verification procedure](controller.md#updating-one-exporter).
+Do not use `apply` to confirm an update.
 
 Remote helper output is capped at 1 MiB per stream. Control characters are
 escaped before display, malformed JSON is refused and `ok` must be a JSON
@@ -171,7 +179,8 @@ boolean.
 ## Helper contract
 
 ```text
-python3 -I exporter.py check|preview|apply|remove|update-exporter EXPECTED_HOST INSTANCE
+python3 -I exporter.py check|preview|apply|remove EXPECTED_HOST INSTANCE
+python3 -I exporter.py update-exporter EXPECTED_HOST INSTANCE [REQUEST]
 ```
 
 - `check` is read-only and needs no root. The other actions need root.
@@ -181,6 +190,10 @@ python3 -I exporter.py check|preview|apply|remove|update-exporter EXPECTED_HOST 
   1 other failure.
 - State is kept in `/var/lib/host-metrics-over-ssh`: `state.json` (0644),
   `lock` (0600) and `private/` (0700) for backups and stored transactions.
+- A requested update records the 32-hex-digit request ID, installed
+  package version and change result only after verifying the running
+  exporter. `check` returns this receipt. The ID correlates the handoff;
+  it is neither a credential nor proof against a dishonest subject.
 - Runs are serialized with a lock. The helper never sources text from
   the site.
 
@@ -278,8 +291,9 @@ same signed `upgrade --store` preview. It accepts exactly one stored
 `Upgrade`/`User` entry for the owned package. The only other allowed entry
 is the `Replaced` older version, with `repo_id` `@System` and no package
 path. New dependencies are refused. It runs `replay` with the same guards, checks the
-unit again, restarts once and verifies. With no newer package it changes
-nothing. There are no general or automatic OS upgrades. Canary one host,
+unit again, restarts once and verifies. With no newer package it records
+completion without changing the package or restarting the service.
+There are no general or automatic OS upgrades. Canary one host,
 using the lab media's earlier and newer RPMs. If an update fails, do not
 proceed to another host. The operator must review the package and service
 state before resuming. Removal restores managed settings and service
@@ -289,8 +303,7 @@ state only; **it does not downgrade or uninstall the RPM**.
 
 The [Fedora 44 lab](../ROADMAP.md#minimal-acceptance-lab) exercised signed
 installation, verification through a jump, an exporter-only upgrade, a
-no-op repeat and removal with SELinux enforcing. The test guest's existing
-administrative policy allowed the disposable verifier to perform both
-administrator handoffs. That is lab harness behavior, not product assisted
-mode. It does not validate an interactive askpass program or authorize
-changing sudo policy on a real host.
+no-op repeat and removal with SELinux enforcing on an **earlier** revision.
+It did not validate the current staged-file handoffs on both guests,
+request-specific verification or interactive password handling. The
+[current lab procedure](lab-verification.md) requires a fresh run.

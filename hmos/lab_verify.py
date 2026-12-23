@@ -25,7 +25,7 @@ import urllib.parse
 from pathlib import Path
 
 from hmos import controller, dashboard, subjects, units
-from hmos.exporter import same_host
+from hmos.exporter import UPDATE_REQUEST, same_host
 
 MONITOR = Path(__file__).resolve().parents[1] / "monitor"
 SLUG = re.compile(r"lab[a-z0-9]{0,9}")
@@ -73,7 +73,7 @@ STEPS = (
     "remove",
 )
 
-# Streamed on SSH stdin to `python3 -I - ACTION ARGS`; never staged on a guest.
+# Only unprivileged observations use stdin. The repository switch runs from a checked file.
 GUEST = r"""
 import configparser, errno, hashlib, http.client, json, os, socket, ssl, subprocess, sys
 
@@ -272,6 +272,7 @@ class Lab:
         ):
             raise RuntimeError(f"{MONITOR}: expected this checkout's executable")
         self.root, self.secrets = root, set()
+        self.helper_digest = subjects._helper()[1]
         self.slug = (root / "instance").read_text().removesuffix("\n")
         if not SLUG.fullmatch(self.slug):
             raise RuntimeError(
@@ -372,15 +373,56 @@ class Lab:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"{Path(argv[0]).name}: {error}") from error
 
+    def staged(self, label, name, args, timeout):
+        """Exercise the administrator's file handoff only on a disposable guest."""
+        digest = {
+            "exporter.py": self.helper_digest,
+            "lab-guest.py": hashlib.sha256(GUEST.encode()).hexdigest(),
+        }[name]
+        folder = f"/root/hmos-{self.slug}"
+        target = f"{folder}/{name}"
+
+        def admin(tool, *options, timeout=60):
+            argv = ["/usr/bin/sudo", "-A", "--", f"/usr/bin/{tool}", *options]
+            proc = subjects._ssh(self.nodes[label], self.ssh, argv, b"", timeout)
+            if proc.returncode:
+                detail = subjects._safe_text(proc.stderr.decode(errors="replace"))
+                raise RuntimeError(f"{label}: staged {tool} failed: {detail}")
+            return proc
+
+        admin("mkdir", "-m", "0700", "--", folder)
+        try:
+            admin(
+                "install",
+                "-o",
+                "root",
+                "-g",
+                "root",
+                "-m",
+                "0644",
+                "-T",
+                "--",
+                f"/mnt/hmos/{name}",
+                target,
+            )
+            actual = admin("sha256sum", "--", target).stdout
+            if actual != f"{digest}  {target}\n".encode():
+                raise RuntimeError(f"{label}: staged {name} digest mismatch")
+            return admin("python3", "-I", target, *args, timeout=timeout)
+        finally:
+            admin("rm", "-f", "--", target)
+            admin("rmdir", "--", folder)
+
     def script(self, label, *args, sudo=False, timeout=300):
         """Run the fixed GUEST script on a guest through the lab's ssh.conf."""
-        argv = ["/usr/bin/python3", "-I", "-", *args]
-        if sudo:
-            argv = ["/usr/bin/sudo", "-A", "--", *argv]
         try:
-            proc = subjects._ssh(
-                self.nodes[label], self.ssh, argv, GUEST.encode(), timeout
-            )
+            if sudo:
+                proc = self.staged(label, "lab-guest.py", args, timeout)
+            else:
+                argv = ["/usr/bin/python3", "-I", "-", *args]
+                proc = subjects._ssh(
+                    self.nodes[label], self.ssh, argv, GUEST.encode(), timeout
+                )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"{label}: SSH failed: {error}") from error
         text = proc.stdout.decode(errors="replace").splitlines()
@@ -392,23 +434,20 @@ class Lab:
             )
         return json.loads(lines[-1].split(" ", 1)[1])
 
+    def update_request(self, label):
+        request = (self.manifest() or {}).get("updates", {}).get(label)
+        if not isinstance(request, str) or not UPDATE_REQUEST.fullmatch(request):
+            raise RuntimeError(f"{label}: missing pending update request")
+        return request
+
     def helper(self, label, action, sudo=False):
-        """Run the helper in the disposable lab; product assisted mode never does this."""
+        """Only the unprivileged check runs without a staged file."""
         if not sudo:
             return subjects._call(self.nodes[label], self.ssh, self.slug, action)
-        data, _ = subjects._helper()
-        command = [
-            "/usr/bin/sudo",
-            "-A",
-            "--",
-            "/usr/bin/python3",
-            "-I",
-            "-",
-            action,
-            self.nodes[label]["expected_host"],
-            self.slug,
-        ]
-        proc = subjects._ssh(self.nodes[label], self.ssh, command, data, 3600)
+        args = [action, self.nodes[label]["expected_host"], self.slug]
+        if action == "update-exporter":
+            args.append(self.update_request(label))
+        proc = self.staged(label, "exporter.py", args, 3600)
         return subjects._result(self.nodes[label], action, proc)
 
     def manage(self, node, action):
@@ -763,19 +802,16 @@ class Lab:
 
     def step_handoff_a(self):
         out = self.monitor("apply", *self.change, code=1)
-        digest = subjects._helper()[1]
         self.need(
             out,
             "* subject node-a (manual): apply",
             "On node-a (inventory label node-a), as an administrator.",
-            f"must print {digest}",
+            f"must print {self.helper_digest}",
             "! Waiting for the handoff on node-a; afterwards rerun apply.",
         )
         if "* subject node-b" in out:
             raise RuntimeError("apply reached node-b before the node-a handoff")
-        return (
-            f"apply stopped for node-a's handoff; helper digest {digest[:16]} matches"
-        )
+        return f"apply stopped for node-a's handoff; helper digest {self.helper_digest[:16]} matches"
 
     def step_install_a(self):
         preview = self.helper("node-a", "preview", sudo=True)
@@ -803,11 +839,10 @@ class Lab:
 
     def step_preview_b(self):
         out = self.monitor("preview", *self.live, "--approve-host", "node-b", code=1)
-        digest = subjects._helper()[1]
         self.need(
             out,
             "On node-b (inventory label node-b), as an administrator.",
-            f"must print {digest}",
+            f"must print {self.helper_digest}",
             "Review the preview; no controller-side change was made.",
         )
         preview = self.helper("node-b", "preview", sudo=True)
@@ -824,6 +859,7 @@ class Lab:
             pending,
             "* subject node-b (assisted): apply",
             "On node-b (inventory label node-b), as an administrator.",
+            f"must print {self.helper_digest}",
             "! Waiting for the handoff on node-b; afterwards rerun apply.",
         )
         self.helper("node-b", "apply", sudo=True)
@@ -1078,28 +1114,40 @@ class Lab:
         new_url = (MEDIA + "empty", MEDIA + "new")
         facts = self.script("node-b", "switch", *new_url, sudo=True, timeout=1800)
         self.repos("node-b", facts, "new")
-        out = self.monitor(*update, "node-b", code=1)
-        self.need(
-            out,
-            "On node-b (inventory label node-b), as an administrator.",
-            "update-exporter node-b",
-            "Rerun the controller apply",
-        )
-        self.helper("node-b", "update-exporter", sudo=True)
-        self.need(self.monitor("apply", *self.change), "ok node-b")
+        self.update_b(update, changed=True)
         new = self.observe("node-b")
         if new["last"] != "update-exporter" or new["nevra"] == b.get("nevra"):
             raise RuntimeError(f"node-b was not updated from {b.get('nevra')}")
-        self.monitor(*update, "node-b", code=1)
-        repeated = self.helper("node-b", "update-exporter", sudo=True)
-        if repeated.get("changed"):
-            raise RuntimeError("the repeat update was not a no-op")
-        self.need(self.monitor("apply", *self.change), "ok node-b")
+        self.update_b(update, changed=False)
         if self.observe("node-b") != new or self.observe("node-a") != a:
             raise RuntimeError("the repeat changed node-b, or node-a changed")
         self.repos("node-a", self.script("node-a", "facts"), "empty")
         return (
             f"node-b {b.get('nevra')} -> {new['nevra']}; repeat no-op; node-a untouched"
+        )
+
+    def update_b(self, update, changed):
+        out = self.monitor(*update, "node-b", code=1)
+        request = self.update_request("node-b")
+        self.need(
+            out,
+            "On node-b (inventory label node-b), as an administrator.",
+            f"must print {self.helper_digest}",
+            f"update-exporter node-b {self.slug} {request}",
+            "update-exporter --verify",
+        )
+        verify = [*update, "node-b", "--verify"]
+        self.need(self.monitor(*verify, code=1), "exporter update not verified")
+        preview = self.helper("node-b", "preview", sudo=True)
+        if bool(preview["transaction"]) != changed:
+            raise RuntimeError("unexpected node-b update preview")
+        result = self.helper("node-b", "update-exporter", sudo=True)
+        if result.get("changed") is not changed:
+            raise RuntimeError("node-b update differed from its preview")
+        self.need(
+            self.monitor(*verify),
+            "ok node-b",
+            "exporter updated" if changed else "no package change",
         )
 
     def step_remove(self):
@@ -1159,6 +1207,11 @@ class Lab:
                 raise RuntimeError(
                     f"monitor remove exited {result.returncode}:\n{self.excerpt(output)}"
                 )
+            self.need(
+                output,
+                f"must print {self.helper_digest}",
+                f"remove {pending} {self.slug}",
+            )
             self.helper(pending, "remove", sudo=True)
             handled.add(pending)
         raise RuntimeError("monitor remove did not finish after both handoffs")

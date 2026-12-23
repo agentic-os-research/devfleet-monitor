@@ -88,6 +88,12 @@ Never add a sudoers rule for `python3 -I -` or another interpreter that reads
 its program from stdin. Subject privilege stays with the administrator who
 runs the reviewed, digest-checked helper locally.
 
+For a route change to the same managed hosts, review the interruption and
+use `remove --keep-exporters` with the old inputs before reapplying.
+Plain removal releases subject ownership. Verify an approved controller
+update using `update-exporter --verify` for that subject, never `apply`.
+Report an unconfirmed handoff or a no-op separately from an upgrade.
+
 Verify a single subject before expanding. Confirm label-to-host mappings,
 collector health and real data, not just a running process. Test TLS and login
 from a permitted client and lack of access from an excluded test client
