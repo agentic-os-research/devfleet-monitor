@@ -31,9 +31,54 @@ paths and invocations are for trials, not a claim that all clients work.
 | Claude Code | `.claude/skills/devfleet-monitor/` | `/devfleet-monitor` | Not verified |
 | Codex CLI | `.agents/skills/devfleet-monitor/` | `$devfleet-monitor` in the skill picker | Not verified |
 
-For example, from the distribution checkout with `HEAD` at the reviewed
-commit, set `project` to the existing target project and choose **one**
-parent directory from the table:
+### Try Claude Code or Codex from GitHub
+
+Use Bash, Git, tar and the client you want to try. No GitHub account is
+needed to download the public repository. Run this once to package the
+pinned commit, including hidden files and executable scripts, without
+copying Git history:
+
+```bash
+mkdir devfleet-trials && cd devfleet-trials &&
+  git clone https://github.com/agentic-os-research/devfleet-monitor.git &&
+  git -C devfleet-monitor archive --prefix=devfleet-monitor/ \
+    00ad1cdf5e0e17ba5c68a99218a4a185b2a351fd > skill.tar
+```
+
+Review the pinned version before launching a client. Run either or both
+blocks below from `devfleet-trials`. Each creates a new project and
+returns you to `devfleet-trials` when you exit the client. Stop on any
+error. Use fictional hosts: separate project folders do not isolate your
+accounts or network.
+
+**Claude Code**
+
+```bash
+mkdir claude &&
+  mkdir -p claude/.claude/skills &&
+  tar -xf skill.tar -C claude/.claude/skills &&
+  (cd claude && claude --permission-mode plan)
+```
+
+Inside Claude Code, type `/devfleet-monitor`.
+
+**Codex CLI**
+
+```bash
+mkdir codex &&
+  mkdir -p codex/.agents/skills &&
+  tar -xf skill.tar -C codex/.agents/skills &&
+  (cd codex && codex --sandbox read-only --ask-for-approval never)
+```
+
+Inside Codex, type `$devfleet-monitor` and select it from the skill picker.
+Do not type it in Bash.
+
+### Install in an existing project or link a personal copy
+
+Run the following examples from the **distribution checkout** with `HEAD`
+at the reviewed commit, not from `devfleet-trials`. Set `project` to the
+existing target project and choose **one** parent directory from the table:
 
 ```bash
 set -o pipefail
@@ -77,7 +122,8 @@ is optional. Installing or invoking the skill does not deploy monitoring.
 
 You can also use the bundled command without an agent.
 
-From the project root with Python 3.11+ (standard library only):
+From the skill directory containing `monitor`, with Python 3.11+
+(standard library only):
 
 ```bash
 ./monitor check --inventory examples/site.example.toml
