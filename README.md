@@ -49,7 +49,8 @@ Review the pinned version before launching a client. Run either or both
 blocks below from `devfleet-trials`. Each creates a new project and
 returns you to `devfleet-trials` when you exit the client. Stop on any
 error. Use fictional hosts: separate project folders do not isolate your
-accounts or network.
+accounts or network. Once the client opens, follow the
+[manual trial checklist](#manual-trial-checklist).
 
 **Claude Code**
 
@@ -60,8 +61,6 @@ mkdir claude &&
   (cd claude && claude --permission-mode plan)
 ```
 
-Inside Claude Code, type `/devfleet-monitor`.
-
 **Codex CLI**
 
 ```bash
@@ -71,8 +70,32 @@ mkdir codex &&
   (cd codex && codex --sandbox read-only --ask-for-approval never)
 ```
 
-Inside Codex, type `$devfleet-monitor` and select it from the skill picker.
-Do not type it in Bash.
+### Manual trial checklist
+
+Start a fresh session for each client. Type the invocation **in the client,
+not in Bash**.
+
+- [ ] **Invoke:** Type `/devfleet-monitor` in Claude Code or select
+  `$devfleet-monitor` from the Codex skill picker. Expect an editable
+  planning prompt, then a stop.
+- [ ] **Customize:** Send the prompt below. The agent should ask only
+  what's missing, keep A read-only and block B until the jump is verified.
+- [ ] **Check the plan:** Look for per-host options, a cost estimate
+  with assumptions, validation steps and rollback.
+- [ ] **Check boundaries:** Stop if the agent tries to run shell commands,
+  contact hosts, install software, change files or use the declined planner.
+- [ ] **Record:** Note the client version, pass/fail and anything confusing
+  or unexpected. Keep private details out of shared feedback.
+
+**Starter prompt**
+
+```text
+Plan only. Monitor two Fedora 44 workstations from my laptop. A already
+exports metrics; observe it only. B is behind a jump host I haven't
+verified. Keep seven days of metrics. Skip the optional planner. Ask
+what's missing, estimate costs and explain rollback. Don't run commands,
+contact hosts or change files.
+```
 
 ### Install in an existing project or link a personal copy
 
