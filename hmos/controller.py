@@ -43,6 +43,11 @@ REQUIRED = (
     "node_network_receive_bytes_total",
 )
 WAIT = {"grafana": 180, "subjects": 300, "poll": 5}
+CREDENTIAL_LIMIT = 1 << 20
+ROUTE_CHANGED = (
+    "SSH settings or routes changed: run remove with the applied alias file "
+    "before applying the new route"
+)
 
 
 class Refused(RuntimeError):
@@ -94,6 +99,31 @@ def digest(path):
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise Refused(f"{path}: not a regular file")
         return sha(stream.read())
+
+
+def credential_bytes(path, private):
+    """Read one operator credential through an owned, non-symlink descriptor."""
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise Refused(
+            f"{path}: cannot securely open credential ({error.strerror})"
+        ) from error
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        forbidden = 0o077 if private else 0o022
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & forbidden
+        ):
+            access = "owner-only" if private else "not writable by group or others"
+            raise Refused(f"{path}: expected a regular file owned by you and {access}")
+        data = stream.read(CREDENTIAL_LIMIT + 1)
+    if len(data) > CREDENTIAL_LIMIT:
+        raise Refused(f"{path}: credential exceeds {CREDENTIAL_LIMIT} bytes")
+    return data
 
 
 def write(path, data, mode):
@@ -197,7 +227,13 @@ def owner(kind, name):
     """Instance label of a Podman object: None if absent, '' if unlabeled."""
     result = sh("podman", kind, "inspect", name, check=False)
     if result.returncode:
-        return None
+        exists = sh("podman", kind, "exists", name, check=False)
+        if exists.returncode == 1:
+            return None
+        detail = (result.stderr or result.stdout).strip()[-300:]
+        raise Refused(
+            f"podman {kind} {name}: inspect failed" + (f": {detail}" if detail else "")
+        )
     item = json.loads(result.stdout)
     item = item[0] if isinstance(item, list) else item
     labels = (
@@ -289,6 +325,7 @@ class Controller:
         self.nodes = sorted(site["subjects"], key=lambda n: n["label"])
         self.layout = units.Layout(opts.instance, Path.home())
         self.prometheus, self.provisioning = prometheus, dashboard.files(site)
+        self.supplied_credentials = None
         try:
             self.m = json.loads(self.layout.manifest.read_text())
         except FileNotFoundError:
@@ -298,15 +335,25 @@ class Controller:
     def save(self):
         write(self.layout.manifest, json.dumps(self.m, indent=1).encode(), 0o600)
 
+    def recorded_ssh(self):
+        """Applied SSH hash, with recovery from the managed-file journal."""
+        if self.m.get("ssh"):
+            return self.m["ssh"]
+        recorded = self.m.get("files", {}).get(str(self.layout.ssh_config), [])
+        return recorded[0] if recorded else None
+
     def ssh_text(self):
         return self.subjects.ssh_config(self.site, self.opts.ssh_config.absolute())
 
-    def files(self, published):
+    def files(self, published, ssh=None):
         L = self.layout
         rendered = units.render(
             self.site, self.prometheus, self.provisioning, L, published
         )
-        rendered[L.ssh_config] = (self.ssh_text(), units.PRIVATE)
+        rendered[L.ssh_config] = (
+            ssh if ssh is not None else self.ssh_text(),
+            units.PRIVATE,
+        )
         return rendered
 
     def drift(self, paths):
@@ -350,6 +397,10 @@ class Controller:
             if sh("podman", "image", "exists", image, check=False).returncode:
                 raise Refused(f"image not preloaded (this tool never pulls): {image}")
         if server["certificate"] == "supplied":
+            self.supplied_credentials = (
+                credential_bytes(self.opts.cert_file, private=False),
+                credential_bytes(self.opts.key_file, private=True),
+            )
             problems = self.certificate_problems(
                 7, self.opts.cert_file, self.opts.key_file
             )
@@ -396,7 +447,7 @@ class Controller:
         if publish:
             self.firewall_check()
 
-    def firewall_check(self):
+    def firewall_check(self, require_rule=False):
         """Exact interface, zone, policies and direct rules; runtime and permanent.
 
         All firewalld reads use sudo -A: runtime reads can need authorization.
@@ -420,6 +471,7 @@ class Controller:
             raise Refused(f"{iface} permanent zone is not {zone}: {text}")
         recorded = self.m["firewall"] and self.m["firewall"]["rule"] == self.rule()
         ours = canonical(self.rule()) if recorded else None
+        allowed = ipaddress.IPv4Network(self.server["allow_from"])
         for where in ("runtime", "permanent"):
             base = ["firewall-cmd", *(["--permanent"] if where == "permanent" else [])]
             known = {}
@@ -436,18 +488,58 @@ class Controller:
 
             fields, rules = parse(sudo(*base, f"--zone={zone}", "--list-all").stdout)
             problems = exposure(fields, rules, port, service_opens, ours)
+            if (
+                require_rule
+                and ours
+                and ours not in {canonical(rule) for rule in rules}
+            ):
+                problems.append("recorded rich rule is missing")
             if set(fields.get("interfaces", [])) - {iface}:
                 problems.append(f"other interfaces {fields['interfaces']}")
             if fields.get("sources"):
                 problems.append(f"source bindings {fields['sources']}")
+            source_zones = {}
+            for other in sudo(*base, "--get-zones").stdout.split():
+                if other == zone:
+                    continue
+                other_fields, other_rules = parse(
+                    sudo(*base, f"--zone={other}", "--list-all").stdout
+                )
+                sources = other_fields.get("sources", [])
+                outside = False
+                for source in sources:
+                    try:
+                        network = ipaddress.ip_network(source, strict=False)
+                    except ValueError:
+                        outside = True
+                        break
+                    if network.version == 4 and not network.subnet_of(allowed):
+                        outside = True
+                        break
+                if not outside:
+                    continue
+                source_zones[other] = sources
+                found = exposure(other_fields, other_rules, port, service_opens, None)
+                problems += [
+                    f"source zone {other} {sources}: {problem}" for problem in found
+                ]
             for policy in sudo(*base, "--get-policies").stdout.split():
                 info, policy_rules = parse(
                     sudo(*base, f"--info-policy={policy}").stdout
                 )
-                inbound = {"ANY", zone} & set(info.get("ingress-zones", []))
-                if inbound and "HOST" in info.get("egress-zones", []):
+                ingress = set(info.get("ingress-zones", []))
+                if {"ANY", zone} & ingress and "HOST" in info.get("egress-zones", []):
                     found = exposure(info, policy_rules, port, service_opens, None)
                     problems += [f"policy {policy}: {p}" for p in found]
+                if "HOST" in info.get("egress-zones", []):
+                    for other, sources in source_zones.items():
+                        if other not in ingress:
+                            continue
+                        found = exposure(info, policy_rules, port, service_opens, None)
+                        problems += [
+                            f"source zone {other} {sources}, policy {policy}: {p}"
+                            for p in found
+                        ]
             for kind in ("rules", "passthroughs"):
                 if sudo(*base, "--direct", f"--get-all-{kind}").stdout.strip():
                     problems.append(f"direct {kind} (not evaluated)")
@@ -630,18 +722,19 @@ class Controller:
 
     def assets(self):
         """Password, TLS pair, Podman secrets and volumes; all kept on removal."""
-        L, opts, label = self.layout, self.opts, f"{units.LABEL}={self.layout.instance}"
+        L, label = self.layout, f"{units.LABEL}={self.layout.instance}"
         for directory, mode in ((L.secrets, 0o700), (L.cert.parent, 0o755)):
             directory.mkdir(exist_ok=True)
             os.chmod(directory, mode)
         if not L.password.exists():
             write(L.password, secrets.token_urlsafe(24).encode(), 0o600)
         if self.server["certificate"] == "supplied":
-            for source, target, mode in (
-                (opts.cert_file, L.cert, 0o644),
-                (opts.key_file, L.key, 0o600),
+            if self.supplied_credentials is None:
+                raise Refused("supplied certificate files were not securely checked")
+            for data, target, mode in (
+                (self.supplied_credentials[0], L.cert, 0o644),
+                (self.supplied_credentials[1], L.key, 0o600),
             ):
-                data = source.read_bytes()
                 if digest(target) != sha(data):
                     write(target, data, mode)
         elif not (L.cert.exists() and L.key.exists()):
@@ -738,10 +831,19 @@ class Controller:
                     "topology changed: run remove with the applied inventory first "
                     "(history and credentials are kept)"
                 )
+            ssh = self.ssh_text()
+            recorded_ssh = self.recorded_ssh()
+            if active and self.m["phase"] == "applied" and not recorded_ssh:
+                raise Refused(
+                    "the applied instance lacks a recorded SSH configuration; "
+                    "restore its manifest from backup or remove it by hand"
+                )
+            if active and recorded_ssh and sha(ssh.encode()) != recorded_ssh:
+                raise Refused(ROUTE_CHANGED)
             boot = self.server["startup"] == "boot"
             if boot and not lingering() and not self.opts.allow_linger:
                 raise Refused("startup = boot needs lingering: add --allow-linger")
-            files = self.files(publish)
+            files = self.files(publish, ssh)
             self.preflight(files, publish)
             L.state.mkdir(mode=0o700, exist_ok=True)
             os.chmod(L.state, 0o700)
@@ -791,12 +893,27 @@ class Controller:
         self.recorded(applied=False)
         problems = [f"phase {self.m['phase']}"] * (self.m["phase"] != "applied")
         recorded = self.m.get("firewall")
-        files = self.files(bool(recorded))
+        ssh = self.ssh_text()
+        recorded_ssh = self.recorded_ssh()
+        if self.m["phase"] == "applied" and not recorded_ssh:
+            problems.append(
+                "manifest lacks the applied SSH configuration; restore it from "
+                "backup or remove the instance by hand"
+            )
+        ssh_changed = bool(recorded_ssh and sha(ssh.encode()) != recorded_ssh)
+        if ssh_changed:
+            problems.append(
+                "SSH settings or routes differ from the applied instance; "
+                "remove it before applying the new route"
+            )
+        files = self.files(bool(recorded), ssh)
         for path in sorted({*map(str, files), *self.m["files"]}):
             actual, wanted = digest(Path(path)), files.get(Path(path))
             if actual not in self.m["files"].get(path, []):
                 problems.append(f"changed outside this tool: {path}")
             elif wanted is None or sha(wanted[0].encode()) != actual:
+                if path == str(L.ssh_config) and ssh_changed:
+                    continue
                 problems.append(f"pending change (run apply): {path}")
         for unit in self.unit_files():
             state = systemctl("is-active", unit, check=False).stdout.strip()
@@ -805,12 +922,10 @@ class Controller:
         if self.server["startup"] == "boot" and not lingering():
             problems.append("startup = boot but lingering is off")
         if recorded:
-            base = ["firewall-cmd", f"--zone={recorded['zone']}"]
-            found = sudo(*base, f"--query-rich-rule={recorded['rule']}", check=False)
-            if found.returncode:
-                problems.append(
-                    f"runtime firewall rule not confirmed: {found.stdout.strip()}"
-                )
+            try:
+                self.firewall_check(require_rule=True)
+            except Refused as error:
+                problems.append(str(error))
         problems += self.certificate_problems(30)
         urls, report = L.urls(self.server, bool(recorded)), {}
         try:
@@ -853,10 +968,10 @@ class Controller:
             if installed not in self.m["files"].get(str(L.ssh_config), []):
                 raise Refused(f"{L.ssh_config} changed outside this tool")
             if installed != sha(self.ssh_text().encode()):
-                raise Refused("SSH settings changed since apply; run apply first")
+                raise Refused(ROUTE_CHANGED)
             pending = self.manage("update-exporter", [node])
             if pending:
-                return self.waiting(pending, "update-exporter")
+                return self.waiting(pending, "apply")
             report = self.wait_health([label], since=time.time())
         return self.report(report, [])
 
@@ -867,7 +982,13 @@ class Controller:
             if self.m["phase"] != "removed":
                 self.drift(self.m["files"])
                 text = self.ssh_text()
-                if sha(text.encode()) != self.m.get("ssh"):
+                recorded_ssh = self.recorded_ssh()
+                if not recorded_ssh:
+                    raise Refused(
+                        "manifest lacks the applied SSH configuration; restore it "
+                        "from backup or remove the instance by hand"
+                    )
+                if sha(text.encode()) != recorded_ssh:
                     raise Refused(
                         "SSH settings or routes differ from the applied instance; "
                         "use the alias file that was applied"
@@ -881,7 +1002,33 @@ class Controller:
                     if str(path) in self.m["files"]
                 }
                 if named:
-                    systemctl("stop", *reversed(named), check=False)
+                    stopped = systemctl("stop", *reversed(named), check=False)
+                    safe = {"inactive", "failed", "unknown"}
+                    states = {
+                        unit: systemctl("is-active", unit, check=False).stdout.strip()
+                        for unit in named
+                    }
+                    live = {
+                        unit: state
+                        for unit, state in states.items()
+                        if state not in safe
+                    }
+                    if live:
+                        detail = (stopped.stderr or stopped.stdout).strip()[-300:]
+                        suffix = f": {detail}" if detail else ""
+                        raise Refused(f"owned services did not stop: {live}{suffix}")
+                objects = [("pod", L.prefix)] + [
+                    ("container", unit[: -len(".service")])
+                    for unit in L.services.values()
+                ]
+                remaining = [
+                    f"{kind} {name}"
+                    for kind, name in objects
+                    if owner(kind, name) is not None
+                ]
+                if remaining:
+                    raise Refused(f"owned workloads did not stop: {remaining}")
+                if named:
                     for path in named.values():
                         self.delete(path)
                     systemctl("daemon-reload")

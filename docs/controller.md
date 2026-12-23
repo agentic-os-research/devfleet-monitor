@@ -33,15 +33,17 @@ monitor remove          --inventory SITE --instance SLUG --ssh-config ALIASES \
 | `--approve-host LABEL` | Repeat once per subject: exactly every inventory label for `apply` and `remove`; exactly one `assisted` subject for `preview` and `update-exporter`. |
 | `--publish` | Allow the inventory's `allow_from` clients to reach Grafana on `address:port`, only once every subject is healthy. Without it, `apply` keeps (or returns) Grafana to loopback only, withdrawing an earlier rule first. |
 | `--allow-linger` | Needed when `startup = "boot"` and lingering is off; also lets `remove` turn off lingering that this instance turned on. Ignored for `login`. |
-| `--cert-file`, `--key-file` | Required together when `certificate = "supplied"`, refused otherwise. |
+| `--cert-file`, `--key-file` | Required together when `certificate = "supplied"`, refused otherwise. Both must be regular files owned by the controller user; the certificate must not be writable by other accounts and the private key must be owner-only. |
 | `--dry-run`, `--format` | Offline preview. With `--instance`, also lists the instance's files as `+` new, `~` changed, `=` unchanged or `!` unmanaged (apply would refuse). |
 
 `preview` connects to one approved `assisted` subject using a temporary
-0600 copy of the generated SSH settings. Unlike `apply --dry-run`, it runs
-a privileged DNF5 preview, which can populate caches and helper state but
-does not install packages or start services. It shows the transaction at
-that point, not a reservation of the package versions. Review again if the
-repositories or installed packages change. `apply --dry-run` stays offline.
+0600 copy of the generated SSH settings, verifies identity read-only and
+returns the administrator handoff for a privileged DNF5 preview. The
+controller never streams privileged Python. The administrator-run preview
+can populate caches and helper state but does not install packages or start
+services. It shows the transaction at that point, not a reservation of the
+package versions. Review again if the repositories or installed packages
+change. `apply --dry-run` stays offline.
 
 Exit status: `0` success and every subject healthy; `1` refused, failed,
 unhealthy subject or a pending human handoff; `2` usage or inventory error.
@@ -99,17 +101,17 @@ restarting with back-off up to five minutes, with no alternative route.
 ## Apply, in order
 
 1. Refuse before changes: unsupported platform, held lock, interrupted
-   removal, changed topology, missing linger approval, missing tools or
+   removal, changed topology or SSH route, missing linger approval, missing tools or
    images, invalid supplied certificate, any existing file at an owned path
    without a matching recorded hash, a same-named Podman object, unit or
    unit-specific drop-in not owned by this instance, a port held by another
    process and, with `--publish`, any firewall conflict (below).
 2. Record the phase, then withdraw the LAN rule if not publishing.
 3. Install the SSH settings and run the subject side one host at a time.
-   A manual subject's handoff, or an identity or exporter failure, stops
-   the run before any later subject and before the stack is launched.
-   After the operator runs the helper, rerun `apply`: it verifies and
-   continues.
+   A `manual` or incomplete `assisted` subject's handoff, or an identity or
+   exporter failure, stops the run before any later subject and before the
+   stack is launched. After the operator runs the helper, rerun `apply`: it
+   verifies and continues.
 4. Write changed files only; generate or copy credentials; create missing
    secrets and volumes; enable lingering if approved and needed.
 5. `daemon-reload` only if a unit changed; restart only units whose inputs
@@ -136,8 +138,11 @@ Reapplying an unchanged inventory changes nothing and restarts nothing.
 Changing only `[collection]` rewrites the Prometheus configuration and the
 data source and restarts those two containers. Changing anything else
 (subjects, aliases, ports, address, zone, certificate mode, startup) is a
-topology change: run `remove` with the old inventory, then `apply`. History
-and credentials survive. An interrupted `apply` resumes when rerun; an
+topology change. Keep the old inventory **and** alias file. If the generated
+SSH settings change, even under the same alias, `status` reports the change
+and `apply` and `update-exporter` refuse it. Run `remove` with the old
+inventory and alias file, then `apply` with the new ones. History and
+credentials survive. An interrupted `apply` resumes when rerun; an
 interrupted `remove` must be finished with `remove`.
 
 ## Firewall policy checked before publishing
@@ -157,6 +162,8 @@ a custom zone. In both runtime and permanent configuration:
   ignored because only IPv4 is published;
 - policies from `ANY` or the zone into `HOST` pass the same tests
   (Fedora's IPv6 neighbour-discovery policy does);
+- another source-bound zone that includes IPv4 clients outside `allow_from`
+  must not admit the port directly or through a policy into `HOST`;
 - there are no direct rules or passthroughs at all.
 
 The instance's own rule is recognized only when it is recorded in the
@@ -167,12 +174,13 @@ firewalld or changes other rules; anything it cannot classify is refused.
 
 ## Status
 
-`status` is read-only. It reports drift and pending changes, inactive
-units, lingering missing for `boot`, the runtime firewall rule, certificate
-expiry within 30 days, the endpoint checks and per-subject health. Then it
-prints, each on its own line, the private preview URL, the LAN URL when
-published, the password file and the certificate with its SHA-256
-fingerprint for clients to verify. It never prints the password.
+`status` is read-only. It reports drift and pending changes, inactive units,
+lingering missing for `boot`, the complete runtime and permanent firewall
+assessment used by publish, certificate expiry within 30 days, the endpoint
+checks and per-subject health. Then it prints, each on its own line, the
+private preview URL, the LAN URL when published, the password file and the
+certificate with its SHA-256 fingerprint for clients to verify. It never
+prints the password.
 
 ## Startup
 
@@ -191,7 +199,10 @@ Tunnels start with Prometheus. Neither mode has been verified on a reboot.
 `generate` creates a P-256 self-signed certificate valid for 397 days with
 `IP:ADDRESS`, `IP:127.0.0.1` and `DNS:localhost`, not a CA. A supplied
 certificate must match its key and name both `ADDRESS` and `127.0.0.1` as
-IP SANs. `apply` refuses a certificate expiring within 7 days. To renew a
+IP SANs. Its source certificate must be an owned regular file not writable
+by other accounts; its source key must be an owned, owner-only regular file.
+Links are refused, and the controller copies the bytes from the checked file
+descriptor. `apply` refuses a certificate expiring within 7 days. To renew a
 generated one, move `secrets/tls.key` and `tls/cert.pem` aside and rerun
 `apply`; clients must then trust the new fingerprint.
 
@@ -206,8 +217,9 @@ reset an existing database. Never put the password in command history.
 `remove` refuses if an owned file was edited or if the SSH settings
 generated from `--ssh-config` differ from those applied (use the same
 alias file and routes). It then withdraws LAN access, stops and deletes
-only the unit files recorded in the manifest, runs the subject side one
-host at a time (a handoff stops it; rerun `remove` afterwards), deletes
+only the unit files recorded in the manifest after every owned service and
+Podman workload is confirmed stopped, runs the subject side one host at a
+time (a handoff stops it; rerun `remove` afterwards), deletes
 the remaining owned files, and restores lingering only with
 `--allow-linger` when this instance turned it on and no other boot
 instance needs it. It keeps the history volumes,

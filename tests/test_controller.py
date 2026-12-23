@@ -89,8 +89,11 @@ class Host:
         self.test, self.calls, self.objects, self.active = test, [], {}, set()
         self.rules = {"runtime": set(), "permanent": set()}
         self.zone = {"target": "default", "interfaces": "lab0", "services": "ssh"}
+        self.other_zones = {}
         self.extra_rules, self.foreign_units, self.images = [], set(), True
         self.metrics, self.direct, self.services = {}, "", {"grafana": "3000/tcp"}
+        self.inspect_errors = set()
+        self.stop_failure = False
         self.policies, self.no_zone = (
             {"allow-host-ipv6": IPV6_POLICY},
             ("", 2, "no zone"),
@@ -128,12 +131,16 @@ class Host:
         if (kind, verb) == ("image", "exists"):
             return "", 0 if self.images else 1, ""
         if verb == "inspect":
+            if (kind, rest[2]) in self.inspect_errors:
+                return "", 125, "simulated inspect failure"
             labels = self.objects.get((kind, rest[2]))
             if labels is None:
                 return "", 125, "no such object"
             key = {"container": "Config", "secret": "Spec"}.get(kind)
             item = {key: {"Labels": labels}} if key else {"Labels": labels}
             return json.dumps([item]), 0, ""
+        if verb == "exists":
+            return "", int((kind, rest[2]) not in self.objects), ""
         if verb == "create":
             label = rest[rest.index("--label") + 1].split("=", 1)
             self.objects[(kind, rest[rest.index("--label") + 2])] = dict([label])
@@ -163,6 +170,8 @@ class Host:
         if verb in ("start", "restart"):
             self.active |= set(names)
         if verb == "stop":
+            if self.stop_failure:
+                return "", 1, "simulated stop failure"
             self.active -= set(names)
         return "", 0, ""
 
@@ -173,6 +182,8 @@ class Host:
             return "running\n", 0, ""
         if last.startswith("--get-zone-of-interface="):
             return self.no_zone if where == "permanent" else ("home\n", 0, "")
+        if last == "--get-zones":
+            return " ".join(["home", *sorted(self.other_zones)]) + "\n", 0, ""
         if last == "--get-policies":
             return " ".join(self.policies) + "\n", 0, ""
         if last.startswith("--info-policy="):
@@ -181,9 +192,17 @@ class Host:
         if last.startswith("--get-all-"):
             return (self.direct if last.endswith("rules") else ""), 0, ""
         if last == "--list-all":
-            rules = "\n".join(f"\t{r}" for r in [*self.rules[where], *self.extra_rules])
-            fields = "".join(f"  {k}: {v}\n" for k, v in self.zone.items())
-            return f"home (active)\n{fields}  rich rules: \n{rules}\n", 0, ""
+            zone = next(x.split("=", 1)[1] for x in rest if x.startswith("--zone="))
+            if zone == "home":
+                values = self.zone
+                listed = [*self.rules[where], *self.extra_rules]
+            else:
+                configured = self.other_zones[zone]
+                values = configured.get(where, configured).get("fields", {})
+                listed = configured.get(where, configured).get("rules", [])
+            rules = "\n".join(f"\t{rule}" for rule in listed)
+            fields = "".join(f"  {key}: {value}\n" for key, value in values.items())
+            return f"{zone} (active)\n{fields}  rich rules: \n{rules}\n", 0, ""
         if last.startswith("--info-service="):
             name = last.split("=")[1]
             return f"{name}\n  ports: {self.services.get(name, '22/tcp')}\n", 0, ""
@@ -468,6 +487,62 @@ class Controller(unittest.TestCase):
         self.assertIn('source address="10.77.0.5" destination', rule)
         self.assertFalse([c for c in self.host.calls if c[0] == "firewall-cmd"])
 
+    def test_source_bound_zone_bypass_and_status_drift_are_refused(self):
+        bypass = {
+            "fields": {"target": "ACCEPT", "sources": "10.88.0.0/16"},
+            "rules": [],
+        }
+        self.host.other_zones["trusted"] = bypass
+        code, output = self.run_action("apply", publish=True)
+        self.assertEqual(code, 1, output)
+        self.assertIn("source zone trusted", output)
+        self.assertEqual(self.mutations(), [])
+        self.assertFalse(self.layout.state.exists())
+
+        self.host.other_zones["trusted"] = {
+            "fields": {"target": "default", "sources": "10.88.0.0/16"},
+            "rules": [],
+        }
+        self.host.policies["trusted-host"] = (
+            "  target: ACCEPT\n  ingress-zones: trusted\n  egress-zones: HOST\n"
+        )
+        code, output = self.run_action("apply", publish=True)
+        self.assertEqual(code, 1, output)
+        self.assertIn("source zone trusted", output)
+        self.assertIn("policy trusted-host", output)
+        self.assertEqual(self.mutations(), [])
+
+        self.host.policies = {"allow-host-ipv6": IPV6_POLICY}
+        self.host.other_zones["trusted"] = {
+            "runtime": {"fields": {"target": "default"}, "rules": []},
+            "permanent": bypass,
+        }
+        code, output = self.run_action("apply", publish=True)
+        self.assertEqual(code, 1, output)
+        self.assertIn("source zone trusted", output)
+        self.assertIn("permanent", output)
+        self.assertEqual(self.mutations(), [])
+
+        self.host.other_zones.clear()
+        self.assertEqual(self.run_action("apply", publish=True)[0], 0)
+        recorded = set(self.host.rules["runtime"])
+        self.host.rules["runtime"].clear()
+        code, output = self.run_action("status")
+        self.assertEqual(code, 1, output)
+        self.assertIn("recorded rich rule is missing", output)
+        self.host.rules["runtime"] = recorded
+        self.host.extra_rules = [
+            'rule family="ipv4" source address="10.88.0.0/16" accept'
+        ]
+        code, output = self.run_action("status")
+        self.assertEqual(code, 1, output)
+        self.assertIn("rich rule", output)
+        self.host.extra_rules.clear()
+        self.host.other_zones["trusted"] = bypass
+        code, output = self.run_action("status")
+        self.assertEqual(code, 1, output)
+        self.assertIn("source zone trusted", output)
+
     def test_credentials_never_follow_redirects(self):
         self.run_action("apply")
         seen = {}
@@ -546,6 +621,70 @@ class Controller(unittest.TestCase):
         creates = [c for c in self.new_calls if "create" in c]
         self.assertEqual(creates, [], "credentials and volumes are reused")
 
+    def test_alias_change_requires_remove_before_contact_or_mutation(self):
+        self.site = site_from(EXAMPLE.replace('"manual"', '"assisted"'))
+        self.assertEqual(self.run_action("apply")[0], 0)
+        original = self.layout.ssh_config.read_text()
+        self.subjects.extra = "Host gateway2\n"
+
+        code, output = self.run_action("apply")
+        self.assertEqual(code, 1, output)
+        self.assertIn("SSH settings or routes changed", output)
+        self.assertEqual(self.mutations(), [])
+        self.assertEqual(self.layout.ssh_config.read_text(), original)
+
+        code, output = self.run_action("status")
+        self.assertEqual(code, 1, output)
+        self.assertIn("remove it before applying the new route", output)
+        self.assertNotIn("pending change (run apply)", output)
+
+        code, output = self.run_action("update-exporter", approve_host=["node-b"])
+        self.assertEqual(code, 1, output)
+        self.assertIn("run remove with the applied alias file", output)
+        self.assertEqual(self.mutations(), [])
+
+        self.subjects.extra = ""
+        self.assertEqual(self.run_action("remove")[0], 0)
+        self.subjects.extra = "Host gateway2\n"
+        code, output = self.run_action("apply")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Host gateway2", self.layout.ssh_config.read_text())
+
+    def test_missing_ssh_hash_recovers_from_managed_file_journal(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        manifest = self.manifest()
+        manifest.pop("ssh")
+        self.layout.manifest.write_text(json.dumps(manifest))
+
+        self.assertEqual(self.run_action("status")[0], 0)
+        self.subjects.extra = "Host gateway2\n"
+        code, output = self.run_action("apply")
+        self.assertEqual(code, 1, output)
+        self.assertIn("SSH settings or routes changed", output)
+        self.assertEqual(self.mutations(), [])
+
+        self.subjects.extra = ""
+        code, output = self.run_action("apply")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            self.manifest()["ssh"], controller.digest(self.layout.ssh_config)
+        )
+
+    def test_missing_all_ssh_records_requires_manual_recovery(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        manifest = self.manifest()
+        manifest.pop("ssh")
+        manifest["files"].pop(str(self.layout.ssh_config))
+        self.layout.manifest.write_text(json.dumps(manifest))
+
+        code, output = self.run_action("status")
+        self.assertEqual(code, 1, output)
+        self.assertIn("restore it from backup or remove the instance by hand", output)
+        for action in ("apply", "remove"):
+            code, output = self.run_action(action)
+            self.assertEqual(code, 1, output)
+            self.assertIn("restore", output)
+
     def test_interrupted_apply_resumes(self):
         self.subjects.fail["node-b"] = RuntimeError("route to builder failed")
         code, output = self.run_action("apply")
@@ -591,6 +730,62 @@ class Controller(unittest.TestCase):
         for kept in (self.layout.password, self.layout.key, self.layout.cert):
             self.assertTrue(kept.exists(), kept)
         self.assertNotIn("rm", {c[1] for c in self.host.calls if c[0] == "podman"})
+
+    def test_remove_keeps_recovery_files_until_services_stop(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        self.host.stop_failure = True
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 1, output)
+        self.assertIn("owned services did not stop", output)
+        self.assertEqual(self.manifest()["phase"], "removing")
+        self.assertTrue((self.layout.quadlets / "hmos-lab.pod").exists())
+        self.assertTrue(self.host.active)
+
+        self.host.stop_failure = False
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.manifest()["phase"], "removed")
+        self.assertFalse(self.host.active)
+
+    def test_remove_fails_closed_on_podman_inspection_and_orphaned_workload(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        pod = ("pod", self.layout.prefix)
+        self.host.objects[pod] = {units.LABEL: "lab"}
+        self.host.inspect_errors.add(pod)
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 1, output)
+        self.assertIn("podman pod", output)
+        self.assertIn("inspect failed", output)
+        self.assertTrue((self.layout.quadlets / "hmos-lab.pod").exists())
+
+        self.host.inspect_errors.clear()
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 1, output)
+        self.assertIn("owned workloads did not stop", output)
+        self.assertTrue((self.layout.quadlets / "hmos-lab.pod").exists())
+
+        del self.host.objects[pod]
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 0, output)
+
+    def test_remove_checks_orphaned_workloads_after_unit_files_are_gone(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        manifest = self.manifest()
+        for path in self.ctl().unit_files().values():
+            if str(path) in manifest["files"]:
+                path.unlink()
+                manifest["files"].pop(str(path))
+        manifest["phase"] = "removing"
+        self.layout.manifest.write_text(json.dumps(manifest))
+        self.host.active.clear()
+        pod = ("pod", self.layout.prefix)
+        self.host.objects[pod] = {units.LABEL: "lab"}
+
+        code, output = self.run_action("remove")
+        self.assertEqual(code, 1, output)
+        self.assertIn("owned workloads did not stop", output)
+        del self.host.objects[pod]
+        self.assertEqual(self.run_action("remove")[0], 0)
 
     def test_remove_refuses_changed_routes_and_spares_unrecorded_units(self):
         self.subjects.handoff.add("node-a")
@@ -650,7 +845,6 @@ class Controller(unittest.TestCase):
             with mock.patch.object(controller, "fetch", flaky):
                 self.assertEqual(self.run_action("apply", publish=True)[0], 0)
             answers[:] = [ssl.SSLCertVerificationError("mismatch")] * 9
-            self.host.rules = {"runtime": set(), "permanent": set()}
             self.layout.cert.write_text(self.layout.cert.read_text())
             with mock.patch.object(controller, "fetch", flaky):
                 code, output = self.run_action("apply", publish=True)
@@ -767,6 +961,45 @@ class Controller(unittest.TestCase):
         moved = site_from(EXAMPLE.replace("10.77.0.10", "10.77.0.12"))
         problems = self.ctl(moved).certificate_problems(30)
         self.assertEqual(problems, ["certificate lacks IP SAN(s) 10.77.0.12"])
+
+    def test_supplied_credentials_require_owned_regular_private_sources(self):
+        self.assertEqual(self.run_action("apply")[0], 0)
+        cert = self.tmp / "supplied-cert.pem"
+        key = self.tmp / "supplied-key.pem"
+        cert.write_bytes(self.layout.cert.read_bytes())
+        key.write_bytes(self.layout.key.read_bytes())
+        self.assertEqual(self.run_action("remove")[0], 0)
+        supplied = site_from(
+            EXAMPLE.replace('certificate = "generate"', 'certificate = "supplied"')
+        )
+
+        os.chmod(cert, 0o666)
+        os.chmod(key, 0o600)
+        code, output = self.run_action("apply", supplied, cert_file=cert, key_file=key)
+        self.assertEqual(code, 1, output)
+        self.assertIn("not writable by group or others", output)
+
+        os.chmod(cert, 0o644)
+        os.chmod(key, 0o644)
+        code, output = self.run_action("apply", supplied, cert_file=cert, key_file=key)
+        self.assertEqual(code, 1, output)
+        self.assertIn("owner-only", output)
+
+        os.chmod(key, 0o600)
+        linked = self.tmp / "linked-key.pem"
+        linked.symlink_to(key)
+        code, output = self.run_action(
+            "apply", supplied, cert_file=cert, key_file=linked
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("cannot securely open credential", output)
+
+        self.layout.cert.unlink()
+        self.layout.key.unlink()
+        code, output = self.run_action("apply", supplied, cert_file=cert, key_file=key)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.layout.cert.read_bytes(), cert.read_bytes())
+        self.assertEqual(self.layout.key.read_bytes(), key.read_bytes())
 
     def ctl(self, site=None):
         site, values = (

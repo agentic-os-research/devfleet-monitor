@@ -49,7 +49,6 @@ KEPT = (
 BLANK = ("No data", "No target", "None in range")
 ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError)
 ERRORS += (subprocess.SubprocessError,)
-REMOVE_HANDOFF = "! Waiting for the handoff on node-a; afterwards rerun remove."
 STEPS = (
     "bridge",
     "fresh",
@@ -394,8 +393,23 @@ class Lab:
         return json.loads(lines[-1].split(" ", 1)[1])
 
     def helper(self, label, action, sudo=False):
-        """The reviewed hmos/exporter.py, streamed exactly as assisted mode does."""
-        return subjects._call(self.nodes[label], self.ssh, self.slug, action, sudo)
+        """Run the helper in the disposable lab; product assisted mode never does this."""
+        if not sudo:
+            return subjects._call(self.nodes[label], self.ssh, self.slug, action)
+        data, _ = subjects._helper()
+        command = [
+            "/usr/bin/sudo",
+            "-A",
+            "--",
+            "/usr/bin/python3",
+            "-I",
+            "-",
+            action,
+            self.nodes[label]["expected_host"],
+            self.slug,
+        ]
+        proc = subjects._ssh(self.nodes[label], self.ssh, command, data, 3600)
+        return subjects._result(self.nodes[label], action, proc)
 
     def manage(self, node, action):
         return subjects.manage(node, self.ssh, self.slug, action)
@@ -771,9 +785,7 @@ class Lab:
         status = self.helper("node-a", "check")
         if not status.get("complete") or status.get("owner") != self.slug:
             raise RuntimeError("node-a: the handoff did not complete")
-        return (
-            f"reviewed helper streamed with sudo -A (preview, apply): {status['nevra']}"
-        )
+        return f"disposable lab administrator ran preview and apply: {status['nevra']}"
 
     def step_existing(self):
         before = {label: self.observe(label) for label in LABELS}
@@ -790,23 +802,38 @@ class Lab:
         return "node-a accepted, node-b refused; owners, packages and units unchanged"
 
     def step_preview_b(self):
-        out = self.monitor("preview", *self.live, "--approve-host", "node-b")
-        self.need(out, "node-b package preview:")
-        if not re.search(r"(?m)^\s+node-exporter-\S+$", out):
-            raise RuntimeError("node-b preview lists no node-exporter package")
+        out = self.monitor("preview", *self.live, "--approve-host", "node-b", code=1)
+        digest = subjects._helper()[1]
+        self.need(
+            out,
+            "On node-b (inventory label node-b), as an administrator.",
+            f"must print {digest}",
+            "Review the preview; no controller-side change was made.",
+        )
+        preview = self.helper("node-b", "preview", sudo=True)
+        if not any(x.startswith("node-exporter-") for x in preview["transaction"]):
+            raise RuntimeError(f"node-b preview: {preview['transaction']}")
         status = self.helper("node-b", "check")
         if status.get("owner") or status.get("nevra"):
             raise RuntimeError("node-b: the preview installed or claimed the exporter")
-        return "assisted preview through node-a listed node-exporter; nothing installed"
+        return "controller required a handoff; lab administrator previewed; no install"
 
     def step_apply(self):
+        pending = self.monitor("apply", *self.change, code=1)
+        self.need(
+            pending,
+            "* subject node-b (assisted): apply",
+            "On node-b (inventory label node-b), as an administrator.",
+            "! Waiting for the handoff on node-b; afterwards rerun apply.",
+        )
+        self.helper("node-b", "apply", sudo=True)
         out = self.monitor("apply", *self.change)
         allow = self.server["allow_from"]
         self.need(out, "ok node-a", "ok node-b", f"LAN URL for {allow}:", self.lan)
         for label in LABELS:
             if not self.helper(label, "check").get("complete"):
                 raise RuntimeError(f"{label}: installation is not complete")
-        return "node-b installed through node-a; both healthy; LAN published to node-a"
+        return "node-b handoff completed; both healthy; LAN published to node-a"
 
     def step_health(self):
         out = self.monitor("status", *self.live, timeout=300)
@@ -1051,11 +1078,23 @@ class Lab:
         new_url = (MEDIA + "empty", MEDIA + "new")
         facts = self.script("node-b", "switch", *new_url, sudo=True, timeout=1800)
         self.repos("node-b", facts, "new")
-        self.need(self.monitor(*update, "node-b"), "ok node-b")
+        out = self.monitor(*update, "node-b", code=1)
+        self.need(
+            out,
+            "On node-b (inventory label node-b), as an administrator.",
+            "update-exporter node-b",
+            "Rerun the controller apply",
+        )
+        self.helper("node-b", "update-exporter", sudo=True)
+        self.need(self.monitor("apply", *self.change), "ok node-b")
         new = self.observe("node-b")
         if new["last"] != "update-exporter" or new["nevra"] == b.get("nevra"):
             raise RuntimeError(f"node-b was not updated from {b.get('nevra')}")
-        self.need(self.monitor(*update, "node-b"), "ok node-b")
+        self.monitor(*update, "node-b", code=1)
+        repeated = self.helper("node-b", "update-exporter", sudo=True)
+        if repeated.get("changed"):
+            raise RuntimeError("the repeat update was not a no-op")
+        self.need(self.monitor("apply", *self.change), "ok node-b")
         if self.observe("node-b") != new or self.observe("node-a") != a:
             raise RuntimeError("the repeat changed node-b, or node-a changed")
         self.repos("node-a", self.script("node-a", "facts"), "empty")
@@ -1081,9 +1120,7 @@ class Lab:
         if self.script("node-a", "connect", grafana)[grafana] == "open":
             raise RuntimeError("node-a still reaches Grafana after removal")
         self.claim(phase="removed")
-        return (
-            "node-a handed off, then finished; units, pod, LAN rule and exporters gone"
-        )
+        return "both subjects handed off; units, pod, LAN rule and exporters gone"
 
     # -- removal ---------------------------------------------------------------
     def manifest(self):
@@ -1093,8 +1130,9 @@ class Lab:
             return None
 
     def finish_removal(self):
-        """Real monitor remove; performs node-a's removal handoff once if asked."""
-        for handed in (False, True):
+        """Real monitor remove; performs each disposable subject handoff once."""
+        handled = set()
+        for _ in range(len(LABELS) + 1):
             result = self.run(
                 MONITOR,
                 "remove",
@@ -1107,11 +1145,23 @@ class Lab:
             output = result.stdout + result.stderr
             if result.returncode == 0:
                 return self.need(output, f"Removed {self.layout.prefix}.")
-            if handed or REMOVE_HANDOFF not in output:
+            pending = next(
+                (
+                    label
+                    for label in LABELS
+                    if label not in handled
+                    and f"! Waiting for the handoff on {label}; afterwards rerun remove."
+                    in output
+                ),
+                None,
+            )
+            if pending is None:
                 raise RuntimeError(
                     f"monitor remove exited {result.returncode}:\n{self.excerpt(output)}"
                 )
-            self.helper("node-a", "remove", sudo=True)
+            self.helper(pending, "remove", sudo=True)
+            handled.add(pending)
+        raise RuntimeError("monitor remove did not finish after both handoffs")
 
     def owned(self, manifest):
         """The manifest describes this site and only this instance's paths."""

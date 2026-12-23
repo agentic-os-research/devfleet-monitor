@@ -11,7 +11,7 @@ still be followed by `down`; capture its outcome separately.
 ```text
 this machine (bridge .1, disposable monitor instance)
    |-- SSH directly ----> node-a (.2): manual subject and ProxyJump
-   `-- SSH via node-a --> node-b (.3): assisted subject
+   `-- SSH via node-a --> node-b (.3): assisted-labelled subject, admin handoff
 ```
 
 ## Usage

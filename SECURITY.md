@@ -23,7 +23,11 @@ Do not infer support for another system from the offline checks.
 - Service installation, package changes, firewall administration and
   lingering can outlive an interactive session. Review the exact operation,
   privilege and recovery path. Never grant general passwordless sudo to
-  make automation convenient. Keep SELinux enforcing.
+  make automation convenient. Never grant a sudoers rule to an interpreter
+  that reads its program from stdin. Keep SELinux enforcing.
+- A supplied TLS certificate and private key must be regular files owned by
+  the controller user. Keep the key owner-only and the certificate
+  non-writable by other accounts; links are refused.
 - Tests that run as the local user are not a sandbox. Only use reviewed
   code and images in an isolated lab for live checks. Never expose secrets
   or a privileged runner to an untrusted pull request. Review reports
@@ -31,11 +35,13 @@ Do not infer support for another system from the offline checks.
 
 ## Reporting
 
-Use GitHub private vulnerability reporting if enabled, or contact a
-maintainer privately. If no private channel is available, request one
-without describing the defect publicly. Do not attach inventories,
-credentials, addresses, full transcripts or system logs. Use a synthetic
-example and identify the affected revision.
+On the distribution repository's **Security** tab, use **Report a
+vulnerability** if available. Otherwise contact a maintainer through an
+established private channel. If neither is available, open an issue titled
+`Private contact requested` with **no technical details** and wait for a
+verified private channel. Never post a report in an issue or pull request.
+In private, use a synthetic example and identify the affected revision.
+Do not attach inventories, credentials, addresses, transcripts or system logs.
 
 Maintainers should acknowledge reports privately, reproduce on an isolated
 setup, review a fix with a regression check and coordinate disclosure with

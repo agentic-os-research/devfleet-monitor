@@ -92,8 +92,8 @@ OpenSSH's compiled-in algorithms apply. For a jump, OpenSSH passes the same
 - `config`: the absolute generated file.
 - `instance`: a slug without `/`. The helper records it as the owner.
 - `action`: `apply`, `remove` or `update-exporter`. There is also an
-  optional `preview`: in assisted mode it prints the package transaction
-  without changing packages.
+  optional `preview`: for an `assisted` subject it returns the administrator
+  handoff for printing the package transaction without changing packages.
 
 Errors are `ValueError`, `OSError`, `RuntimeError` or subprocess errors.
 `HandoffRequired` is a `RuntimeError` that contains the operator's
@@ -122,20 +122,21 @@ user. A mismatch stops before any change.
 | --- | --- | --- | --- |
 | `existing` | Read-only check of a loopback-only exporter, identity and required collectors; reports missing collectors. | No contact; the controller drops only its forward and target. | Refused (`ValueError`). |
 | `manual` | Return if already complete. Otherwise raise `HandoffRequired`. | Return when the helper no longer records ownership. Otherwise hand off. | Always hand off. Then verify with `apply`. |
-| `assisted` | Return without sudo if already complete. Otherwise stream the helper through `sudo -A`, then check again. | The same, restoring owned changes only. | Always run the helper, then verify completeness as for `apply`. Without a newer package it changes nothing. |
+| `assisted` | Return if already complete. Otherwise use the same administrator handoff as `manual`. | Return when ownership is gone; otherwise hand off. | Always hand off. Then verify with `apply`. |
 
-Assisted mode sends the reviewed local helper on the SSH session's standard
-input:
+Privileged streaming is deliberately disabled. A sudoers entry for this
+shape would authorize arbitrary Python supplied on stdin, not only the
+reviewed helper:
 
 ```text
 sudo -A -- /usr/bin/python3 -I - ACTION EXPECTED_HOST INSTANCE
 ```
 
-Nothing is staged in a user-writable path. No password or token is passed.
-The helper output does not contain credentials. If `sudo -A` cannot run
-without a prompt, the runner raises `HandoffRequired`. The subject owner
-can configure an askpass program or a narrow rule. The runner never adds
-sudo policy.
+Do not create that rule, even with fixed arguments. The controller uses SSH
+only for the unprivileged read-only check, then raises `HandoffRequired`.
+The administrator stages the reviewed helper in a root-owned directory,
+checks its digest and runs it locally as described below. The runner never
+adds sudo policy.
 
 **Manual handoff.** The handoff message contains the helper's current
 SHA-256 digest:
@@ -156,11 +157,16 @@ sudo -A rm /root/hmos-INSTANCE/exporter.py && sudo -A rmdir /root/hmos-INSTANCE
   existing root shell. Never add a sudo rule for this.
 - When run as root from a file, the helper refuses a file or directory that
   is not root-owned or is writable by others.
-- The lab follows these same steps on guest A, then reruns the controller.
+- The lab simulates the administrator handoff on both guests and reruns
+  the controller to verify completion.
 
 **Manual updates** always hand off: a previous update never counts as done.
 After the operator reports completion, the controller verifies with `apply`,
 which is read-only when the installation is already complete.
+
+Remote helper output is capped at 1 MiB per stream. Control characters are
+escaped before display, malformed JSON is refused and `ok` must be a JSON
+boolean.
 
 ## Helper contract
 
@@ -284,6 +290,7 @@ state only; **it does not downgrade or uninstall the RPM**.
 The [Fedora 44 lab](../ROADMAP.md#minimal-acceptance-lab) exercised signed
 installation, verification through a jump, an exporter-only upgrade, a
 no-op repeat and removal with SELinux enforcing. The test guest's existing
-administrative policy allowed the helper to run without a password. It
-does not validate an interactive askpass program or authorize changing
-sudo policy on a real host.
+administrative policy allowed the disposable verifier to perform both
+administrator handoffs. That is lab harness behavior, not product assisted
+mode. It does not validate an interactive askpass program or authorize
+changing sudo policy on a real host.

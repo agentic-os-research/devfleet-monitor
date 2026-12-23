@@ -1,29 +1,50 @@
 # Devfleet Monitor
 
-**Devfleet Monitor is an agentic skill for Copilot CLI.** Install the skill,
-then use it to build your own private monitor for Linux workstations and
-servers reachable over SSH.
+**Devfleet Monitor is an agentic skill.** Install the complete package,
+then ask your coding agent to help you design a private monitor for your
+Linux workstations and servers reachable over SSH.
 
-Tell Copilot which machines to monitor, how to reach them and who should
+Tell the agent which machines to monitor, how to reach them and who should
 see the dashboard. It helps you choose a sampling interval and retention
 period, plan each host's setup and preview the configuration offline.
 The bundled `monitor` command applies the plan only with your explicit
 approval. Once deployed, Prometheus collects metrics and Grafana displays
-them on your trusted LAN without needing Copilot.
+them on your trusted LAN without needing an agent.
 
-**Experimental, developed on Fedora 44 x86_64.** Before the rename to `devfleet-monitor`, the
+**Experimental, developed on Fedora 44 x86_64.** An earlier
 [Fedora 44 acceptance run](ROADMAP.md#minimal-acceptance-lab) passed all
-22 steps with two disposable guests and one local server.
+22 steps with two disposable guests and one local server. It predates the
+current administrator handoff and SSH route checks.
 Other distributions, releases, architectures and operating systems are
 unproven. Contributions welcome.
 
-## 1. Install the skill in Copilot CLI
+## 1. Install the skill
 
-Review a complete checkout at a trusted revision. Install the **whole**
-`devfleet-monitor` directory under `~/.copilot/skills/` (personal)
-or `.github/skills/` (one project). A single `SKILL.md` URL omits the runner,
-guides and examples. Do not overwrite an existing skill. For example, from
-the root of a reviewed checkout, register a personal link:
+Review a pinned revision of the distribution. Put the **whole package**
+in one of the directories below, relative to a separate project. A catalog
+entry or a single `SKILL.md` omits the runner, guides and examples. The
+paths and invocations are for trials, not a claim that all clients work.
+
+| Client | Project directory | Type in the client | Evidence |
+| --- | --- | --- | --- |
+| GitHub Copilot CLI | `.github/skills/devfleet-monitor/` | `/devfleet-monitor` | [Starter observed on an earlier revision](ROADMAP.md#rehearsal-record) |
+| Claude Code | `.claude/skills/devfleet-monitor/` | `/devfleet-monitor` | Not verified |
+| Codex CLI | `.agents/skills/devfleet-monitor/` | `$devfleet-monitor` in the skill picker | Not verified |
+
+For example, from the distribution checkout with `HEAD` at the reviewed
+commit, set `project` to the existing target project and choose **one**
+parent directory from the table:
+
+```bash
+set -o pipefail
+project=/path/to/project
+skills="$project/.github/skills"
+test -d "$project" && mkdir -p "$skills" && mkdir "$skills/devfleet-monitor" &&
+  git archive --format=tar HEAD | tar -xf - -C "$skills/devfleet-monitor"
+```
+
+Stop on any error. Do not overwrite an existing skill. As an alternative
+for personal use in Copilot CLI, link a clean, reviewed checkout:
 
 ```bash
 skills="${COPILOT_HOME:-$HOME/.copilot}/skills"
@@ -31,13 +52,16 @@ mkdir -p "$skills" && ln -sT "$PWD" "$skills/devfleet-monitor"
 copilot skill list --json
 ```
 
-Check the active path, especially if there are duplicate names. A link
-tracks edits to its source. Start a new session or use `/skills reload`.
+A link tracks edits to its source. Start a new session (or `/skills reload`
+in Copilot CLI). Confirm the client selected exactly one enabled copy at
+the reviewed path before proceeding. Discovery is not a [behavior
+test](CONTRIBUTING.md#skill-rehearsal).
 
 ## 2. Use the skill to design your monitor
 
-Run `/devfleet-monitor`. It returns an editable `/plan` prompt and stops.
-Customize the prompt and send it back. For example:
+Invoke the skill as shown above. Expect an editable planning request and
+a stop, not a connection or an installation. Customize the request and
+send it back. For example, in Copilot CLI:
 
 ```text
 /plan Use devfleet-monitor. Monitor my workstation directly and my build
@@ -45,6 +69,7 @@ server through a jump host. Show both on one dashboard on my laptop.
 Keep 7 days of metrics. Plan offline and ask before connecting to anything.
 ```
 
+In a client without inline `/plan`, replace that prefix with `Plan only.`
 See [a worked conversation](examples/start-here.md). The companion planner
 is optional. Installing or invoking the skill does not deploy monitoring.
 
@@ -81,15 +106,17 @@ a powered-off machine. Prometheus has no backfill when the server sleeps.
 1. Make a private inventory and a dedicated SSH file. Follow the
    [subject guide](docs/subjects.md) to pin host identities and choose
    `existing`, `manual` or `assisted` separately for every machine. Only
-   authorize machines you administer. Exporter updates are **not** an
-   automatic part of installation.
+   authorize machines you administer. `manual` and `assisted` both stop for
+   the same administrator-run helper; the controller never streams code to
+   privileged Python. Exporter updates are **not** an automatic part of
+   installation.
 2. Follow the [controller runbook](docs/controller.md) on the monitoring
    server. Review the package, certificate, port, service and firewall
    changes. Start privately and check one machine first. Do not copy
    example addresses into an actual firewall.
 3. Confirm both the expected metrics and the dashboard's access controls.
    Keep monitoring credentials, TLS keys, local state and logs outside Git.
-   Monitoring itself does not require Copilot or another model service.
+   Monitoring itself does not require a model service.
 
 Read the [decision guide and budget worksheet](docs/planning.md), [roadmap
 and evidence gates](ROADMAP.md) and [contributor guide](CONTRIBUTING.md).
@@ -109,9 +136,10 @@ explains the evidence required to add a distribution or version.
 ## Development and review
 
 GitHub Copilot CLI assisted with design, implementation, documentation,
-tests and the Fedora lab. Separate AI sessions reviewed the code and
-test evidence. Model identifiers are unlisted. AI review is not human
-approval; no final human review of this snapshot has been recorded.
+tests, the Fedora lab and the cross-client rehearsal cases. Separate AI
+sessions reviewed code and test evidence. Model identifiers are unlisted.
+AI review is not human approval; no final human review of this snapshot
+has been recorded.
 
 ## License
 

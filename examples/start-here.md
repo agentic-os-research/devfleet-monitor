@@ -1,10 +1,11 @@
 # From an idea to a decision
 
-Run `/devfleet-monitor`. Edit its starter rather than filling out a
-long form. Here is a complete second message:
+[Invoke the skill in your client](../README.md#1-install-the-skill).
+Edit its starter rather than filling out a long form. Here is a complete
+second message (in Copilot CLI you can prefix it with `/plan`):
 
 ```text
-/plan Use devfleet-monitor with examples/site.example.toml.
+Plan only. Use devfleet-monitor with its bundled examples/site.example.toml.
 My local server should show both hosts side by side. One already exports
 metrics; on the other I can run the installer myself. I don't know whether
 the jump host permits forwarding. Plan offline. Offer optional tools.

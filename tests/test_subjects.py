@@ -476,21 +476,19 @@ class Subjects(unittest.TestCase):
         updated = {**done, "last": "update-exporter"}
         with self.assertRaisesRegex(subjects.HandoffRequired, "update-exporter"):
             self.manage("manual", "update-exporter", [updated])
-        self.manage("assisted", "update-exporter", [done, {"ok": True}, done])
-        self.assertEqual(self.calls[1][6], "update-exporter")
-        with self.assertRaisesRegex(RuntimeError, "exit 1"):
-            self.manage("assisted", "apply", [pending, {"ok": True, "exit": 1}])
+        with self.assertRaisesRegex(subjects.HandoffRequired, "update-exporter"):
+            self.manage("assisted", "update-exporter", [done])
+        self.assertEqual(len(self.calls), 1)
+        with self.assertRaises(subjects.HandoffRequired):
+            self.manage("assisted", "apply", [pending])
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotEqual(self.calls[0][0], "/usr/bin/sudo")
         self.manage("manual", "apply", [done])
-        self.manage("assisted", "apply", [pending, {"ok": True}, done])
-        self.assertEqual(
-            self.calls[1], ["/usr/bin/sudo", "-A", "--", "/usr/bin/python3", "-I", "-",
-                            "apply", "machine-b", "lab"]
-        )  # fmt: skip
         self.manage("assisted", "apply", [done])
         self.assertEqual(len(self.calls), 1)
-        fallback = "sudo -A is unavailable(.|\n)*existing root shell"
-        with self.assertRaisesRegex(subjects.HandoffRequired, fallback):
-            self.manage("assisted", "apply", [pending, None])
+        with self.assertRaises(subjects.HandoffRequired) as preview:
+            self.manage("assisted", "preview", [pending])
+        self.assertEqual(str(preview.exception).count(" preview machine-b lab"), 1)
         with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
             self.manage(
                 "assisted", "remove", [{"ok": False, "message": "identity mismatch"}]
@@ -501,6 +499,44 @@ class Subjects(unittest.TestCase):
                 self.manage(*args)
         with self.assertRaises(ValueError):
             subjects.manage({}, Path("ssh_config"), "lab", "apply")
+
+    def test_remote_output_is_bounded_and_terminal_controls_are_escaped(self):
+        with mock.patch.object(subjects, "OUTPUT_LIMIT", 1024):
+            result = subjects._bounded_run(
+                [sys.executable, "-c", "import sys; sys.stdout.write('x' * 2048)"],
+                b"",
+                10,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"remote output exceeded", result.stderr)
+        with mock.patch.object(subjects, "OUTPUT_LIMIT", 1024):
+            result = subjects._bounded_run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stderr.write('x' * 2048)",
+                ],
+                b"",
+                10,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"remote output exceeded", result.stderr)
+
+        control = "\x1b]52;c;YXR0YWNr\x07\u202eforged".encode()
+        proc = subprocess.CompletedProcess([], 1, b"", control)
+        with self.assertRaises(RuntimeError) as raised:
+            subjects._result({"label": "node-b"}, "check", proc)
+        message = str(raised.exception)
+        self.assertNotIn("\x1b", message)
+        self.assertNotIn("\u202e", message)
+        self.assertIn("\\x1b", message)
+        self.assertIn("\\u202e", message)
+
+        malformed = subprocess.CompletedProcess([], 0, b"HMOS-RESULT []\n", b"")
+        with self.assertRaisesRegex(RuntimeError, "malformed result"):
+            subjects._result({"label": "node-b"}, "check", malformed)
 
 
 if __name__ == "__main__":

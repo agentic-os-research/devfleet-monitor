@@ -9,7 +9,7 @@ source change should be necessary.
 Copy this prompt, replace the brackets, and keep the result in your session:
 
 ```text
-/plan Add support for [item] in [scope] to devfleet-monitor.
+Plan only: add support for [item] in [scope] to devfleet-monitor.
 It solves [operator need]. Trace one comparable setting end to end.
 Identify consumers, supported platforms, units, existing defaults, missing
 evidence, and the smallest safe change. Propose tests and rollback. Show

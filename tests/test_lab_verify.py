@@ -241,8 +241,10 @@ class FakeLab(lab_verify.Lab):
             )
         assert aliases == str(self.root / "aliases")
         if action == "preview":
+            text = subjects.handoff(self.nodes["node-b"], "lab1", "preview")
             return done(
-                f"* subject node-b (assisted): preview\nnode-b package preview:\n  {OLD}\n"
+                code=1,
+                stderr=f"monitor: error: {text}\n",
             )
         if action == "status":
             if w.drifted():
@@ -257,10 +259,8 @@ class FakeLab(lab_verify.Lab):
                     code=1,
                     stderr="monitor: error: node-a is manual; updates need an assisted subject\n",
                 )
-            if w.repo["node-b"] == "new" and w.nevra["node-b"] != NEW:
-                w.nevra["node-b"], w.exporter["node-b"] = NEW, "b-2"
-                w.last["node-b"] = "update-exporter"
-            return done("ok node-b\n")
+            text = subjects.handoff(self.nodes["node-b"], "lab1", "update-exporter")
+            return done(code=1, stderr=f"monitor: error: {text}\n")
         if action == "remove":
             assert "--publish" not in flags
             w.remove_units()
@@ -268,7 +268,10 @@ class FakeLab(lab_verify.Lab):
                 return done(
                     "! Waiting for the handoff on node-a; afterwards rerun remove.\n", 1
                 )
-            w.installed["node-b"] = False
+            if w.installed["node-b"]:
+                return done(
+                    "! Waiting for the handoff on node-b; afterwards rerun remove.\n", 1
+                )
             for path in (L.ssh_config, prom):
                 path.unlink(missing_ok=True)
             L.prometheus.rmdir()
@@ -286,11 +289,14 @@ class FakeLab(lab_verify.Lab):
             text = subjects.handoff(node, "lab1", "apply")
             wait = "! Waiting for the handoff on node-a; afterwards rerun apply."
             return done(f"* subject node-a (manual): apply\n{text}\n{wait}\n", 1)
+        if not w.installed["node-b"]:
+            node = self.nodes["node-b"]
+            text = subjects.handoff(node, "lab1", "apply")
+            wait = "! Waiting for the handoff on node-b; afterwards rerun apply."
+            return done(f"* subject node-b (assisted): apply\n{text}\n{wait}\n", 1)
         interval = int(re.search(r"interval_seconds = (\d+)", inventory.read_text())[1])
         changed, restarted = 0, "none"
-        if not w.installed["node-b"]:
-            w.installed["node-b"], w.exporter["node-b"] = True, "b-1"
-            w.last["node-b"] = "apply"
+        if not w.loaded:
             w.install()
             changed = 14
         elif interval != w.interval:
@@ -346,14 +352,20 @@ class FakeLab(lab_verify.Lab):
     def helper(self, label, action, sudo=False):
         w = self.world
         w.guest_calls.append([label, "helper", action, sudo])
-        assert sudo == (action != "check") and (label == "node-a" or not sudo)
+        assert sudo == (action != "check")
         if action == "preview":
             return {"ok": True, "transaction": [OLD]}
         if action in ("apply", "remove"):
             w.installed[label] = action == "apply"
-            w.exporter[label] = "a-1" if action == "apply" else ""
+            w.exporter[label] = f"{label[-1]}-1" if action == "apply" else ""
             w.last[label] = action
             return {"ok": True}
+        if action == "update-exporter":
+            changed = w.repo[label] == "new" and w.nevra[label] != NEW
+            if changed:
+                w.nevra[label], w.exporter[label] = NEW, "b-2"
+            w.last[label] = action
+            return {"ok": True, "changed": changed}
         on = w.installed[label]
         return {
             "owner": "lab1" if on else None,
@@ -505,7 +517,7 @@ class LabTest(unittest.TestCase):
         w, L = self.world, self.world.layout
         monitor = [c[1] for c in w.calls if c[0] == str(lab_verify.MONITOR)]
         self.assertEqual(monitor[:5], ["check", "apply", "apply", "preview", "preview"])
-        self.assertEqual(monitor.count("remove"), 2)
+        self.assertEqual(monitor.count("remove"), 3)
         self.assertEqual(w.repo, {"node-a": "empty", "node-b": "new"})
         self.assertEqual(w.nevra, {"node-a": OLD, "node-b": NEW})
         sudo = [c for c in w.guest_calls if c[-1] is True]
@@ -514,6 +526,8 @@ class LabTest(unittest.TestCase):
             [
                 ["node-a", "helper", "preview", True],
                 ["node-a", "helper", "apply", True],
+                ["node-b", "helper", "preview", True],
+                ["node-b", "helper", "apply", True],
                 [
                     "node-b",
                     "switch",
@@ -521,7 +535,10 @@ class LabTest(unittest.TestCase):
                     lab_verify.MEDIA + "new",
                     True,
                 ],
+                ["node-b", "helper", "update-exporter", True],
+                ["node-b", "helper", "update-exporter", True],
                 ["node-a", "helper", "remove", True],
+                ["node-b", "helper", "remove", True],
             ],
         )
         for name in ("wrong-key", "browser", "site-interval.toml", lab_verify.BACKUP):

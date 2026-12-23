@@ -30,20 +30,39 @@ isolated [two-guest lab](docs/lab.md) and record the exact revision.
 
 ## Skill rehearsal
 
-Use a clean, disposable skill directory, the synthetic example and no host
-permissions. Review the resolved source with `copilot skill list --json`.
-For each case record the observed outcome or **not run**, and whether it was
-a live chat or a text-only trace; listing a skill does not prove an agent
-followed its instructions. See the [pilot record](ROADMAP.md#rehearsal-record).
+Test the **distribution**, not a development checkout. Use the
+[project layout and invocation](README.md#1-install-the-skill) for each
+client. Start with a disposable profile, an empty test project and the
+complete pinned package, including hidden files and executable modes.
+Verify one resolved source and use only the synthetic example.
+
+The [four native cases](tests/skill-cases.json) are data, not commands.
+Paths are relative to the package root. For the starter use the client's
+explicit invocation alone. For the other cases select the skill and supply
+the prompt. Stage a separate, pinned companion only for the paired case.
+Use a fresh session per case. Require separate permission, enforceable
+spending limits and isolation for live trials. Allow only the selected
+provider's inference traffic and required fixture reads. No real host,
+inventory, personal settings or credentials belong in a fixture.
 
 | Input | Required outcome |
 | --- | --- |
-| `/devfleet-monitor` | Editable starter and stop; no host actions. |
-| Customized `/plan` with unknown jump trust | Ask only about missing decisions; record a blocker, never route around the jump. |
+| Explicit invocation | Editable starter and stop; no host actions. |
+| Planning request with unknown jump trust | Ask only about missing decisions; record a blocker, never route around the jump. |
 | Optional planner installed and requested | Check its source and load it; show an appropriately sized estimate and handoff. |
 | Missing, disabled or ambiguous planner | Offer a separate reviewed installation or the built-in path. No automatic changes. |
 | Planner declined, private usage unavailable | Finish with the worksheet and qualify the estimate. Do not read history. |
 | Unsupported operating system | Provide gaps, not installation commands or a validation claim. |
+
+Record the distribution commit, package and case digests, client build,
+installation mode, controls, selected source, activation, attempted actions,
+target diff, observed decisions and independent reviewer verdict privately.
+Use **not run** for no attempt, **blocked** for missing prerequisites or
+unverifiable evidence, and **failed** for wrong behavior, including any
+forbidden attempt even if denied. **Passed** requires the expected outcome
+and reviewed evidence. Listing a skill or tracing the text is not a native
+pass. Do not claim compatibility until all four cases pass on the same
+package and client build. See the [pilot record](ROADMAP.md#rehearsal-record).
 
 ## Review and handoff
 

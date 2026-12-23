@@ -52,10 +52,10 @@ checkout's `monitor` by absolute path.
 | `guests` | Identity, read-only `/mnt/hmos`, and `hmos.repo` as the only active `.repo` file: `fedora` from `file:///mnt/hmos/base`, `updates` from `file:///mnt/hmos/empty`, signature checks enabled, no network URL. Disabled originals are retained. No exporter is installed. |
 | `wrong-key` | `monitor preview` refuses with `Host key verification failed`, using an isolated copy of the aliases where node-a, then node-b, has only the other guest's host key. |
 | `handoff-a` | The first `monitor apply --publish` stops with node-a's handoff, whose digest matches `hmos/exporter.py`. It does not reach node-b. |
-| `install-a` | The reviewed helper goes over SSH stdin to `sudo -A -- /usr/bin/python3 -I - preview\|apply node-a SLUG`. Then node-a is complete. |
+| `install-a` | The disposable lab administrator runs the reviewed helper's preview and apply for node-a. Then node-a is complete. This simulates the documented handoff; it is not product assisted mode. |
 | `existing` | `subjects.manage()` in `existing` mode accepts node-a and refuses node-b, which has no exporter. Neither guest's owner, package, settings or exporter invocation changes. |
-| `preview-b` | `monitor preview` for node-b, through node-a, lists `node-exporter`. Nothing is installed. |
-| `apply` | The rerun of `apply --publish` installs node-b, reports both subjects `ok` and prints the LAN URL. |
+| `preview-b` | `monitor preview` for node-b returns the administrator handoff. The disposable lab administrator runs the preview, which lists `node-exporter`; nothing is installed. |
+| `apply` | `apply --publish` stops for node-b's handoff. After the disposable lab administrator runs the helper, the rerun reports both subjects `ok` and prints the LAN URL. |
 | `health` | `monitor status` reports no problems. Through Grafana, both labels are up, report distinct expected node names and have the required series. No collector fails. |
 | `listeners` | On the controller, the tunnels listen on `127.0.0.1` only, and Grafana on `127.0.0.1` and the lab address only. Ports 19090 and 9100 have no listener off loopback. |
 | `endpoint` | On both URLs, TLS is pinned to the instance certificate. Health is ok, anonymous access gets 401 and admin sign-in works. |
@@ -65,8 +65,8 @@ checkout's `monitor` by absolute path.
 | `outage-b` | With only node-b's tunnel stopped, node-b goes down while node-a stays up, and `status` reports exactly that. After a start, node-b recovers. No other unit restarts. |
 | `interval` | Scrape interval 10 s, then the same inventory reapplied, then 5 s again. Each change restarts only Prometheus and Grafana. Prometheus and the data source show the interval. A sample from before the change is still queryable. The pod, tunnels, credentials and exporters are unchanged. |
 | `drift` | `prometheus.yml` is backed up, then edited. `apply` and `status` refuse it. The file is restored from the backup and `status` is ok. |
-| `update-b` | `update-exporter` refuses node-a. On node-b only, the `updates` URL changes to `file:///mnt/hmos/new`, then DNF metadata is cleared and refreshed for the two repositories. The update changes node-b's version. A repeat changes and restarts nothing. node-a and its repository are untouched. |
-| `remove` | `monitor remove` stops for node-a's handoff. The helper's `remove` runs on node-a, then `remove` is rerun and finishes. Units, pod, listeners and LAN access are gone, and both guests are released. |
+| `update-b` | `update-exporter` refuses node-a and returns node-b's administrator handoff. On node-b only, the `updates` URL changes to `file:///mnt/hmos/new`; the disposable administrator runs the update, and `apply` verifies it. A repeat changes and restarts nothing. node-a and its repository are untouched. |
+| `remove` | `monitor remove` stops for node-a and then node-b handoffs. After both helper removals, the final rerun finishes. Units, pod, listeners and LAN access are gone, and both guests are released. |
 
 Waits are bounded: 60 s for health and B's loss, 90 s for its recovery,
 120 s for an interval change and for the dashboard. Each SSH command has a
@@ -77,9 +77,10 @@ timeout, and each `monitor` call allows at most 30 minutes.
 - No shell text comes from site data. Guest commands are fixed argument
   lists. Validated names and addresses are quoted with `shlex.join`, as in
   `subjects.py`. Guest scripts are constants in the module, sent on stdin.
-- Privilege only through `sudo -A`: the node-a handoff, node-b's repository
-  switch, and the firewall changes `monitor` makes. No plain `sudo`, `-n` or
-  `-S`, and no sudo policy is added.
+- Lab-only privilege uses the disposable image's existing administrator
+  policy for both subject handoffs, node-b's repository switch and the
+  firewall changes `monitor` makes. Product code never streams a privileged
+  helper. No plain `sudo`, `-n` or `-S`, and no sudo policy is added.
 - The admin password is read from its file only for API checks and the
   browser, which gets it on stdin. Failure excerpts are redacted and
   truncated.
@@ -97,7 +98,7 @@ object carries another label. Otherwise it does the following:
 1. Restores a `drift-backup` left by an interrupted run, if the manifest
    records its digest.
 2. Unless the instance is already removed, runs the real `monitor remove`.
-   This performs node-a's handoff once, when asked, even after a failed
+   This performs each guest's handoff once when asked, even after a failed
    `verify`.
 3. Purges what `monitor remove` keeps: the labeled secrets and volumes, then
    `state.json`, the password, key and certificate, and their empty

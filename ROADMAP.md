@@ -1,10 +1,9 @@
 # Delivery and evidence
 
-The recorded skill rehearsals and live lab predate the rename to
-`devfleet-monitor`. They do not verify the new `/devfleet-monitor` invocation
-or the updated Grafana dashboard title and systemd unit descriptions.
-Revision IDs below identify the original test inputs. A source-only
-snapshot does not include their development history.
+The recorded rehearsals and lab runs are historical. They do not verify the
+current planning instructions, administrator handoffs or SSH route checks.
+Revision IDs identify the original test inputs. A source-only snapshot
+does not include their development history.
 
 ## Offline pilot
 
@@ -36,6 +35,16 @@ missing decisions. These were synthetic CLI runs, not a recording of
 the interactive terminal UI. The offline inventory and pinned Prometheus
 parser checks passed, including maximum and one-past inputs. Results apply
 only to that revision.
+
+The first renamed distribution, `db8ac4b6659884831b17e5e8d55ca24a42f3d5c9`,
+has the same tree as the separately tested `devfleet-monitor` export. In a
+disposable profile Copilot CLI resolved one enabled copy. The CLI prompt
+`/devfleet-monitor` returned an editable `/plan` starter and stopped. This
+was not an interactive UI recording or a test of the full companion matrix.
+The same export passed 84 unit tests, four pinned Prometheus checks and all
+22 Fedora lab steps followed by teardown. Neither that result nor project
+discovery qualifies another revision or client. Repeat the
+[native cases](CONTRIBUTING.md#skill-rehearsal) and lab on the final package.
 
 ## Fedora 44 implementation
 
@@ -93,7 +102,7 @@ SELinux and two fresh Fedora Cloud Base Generic 44-1.7 guests. The
 
 | Area | Observed result |
 | --- | --- |
-| Trust and installation | Signed image and RPM checks passed. Both wrong-key cases were refused. The harness performed the manual handoff on A and the assisted installation on B through A. |
+| Trust and installation | Signed image and RPM checks passed. Both wrong-key cases were refused. The historical harness performed the manual handoff on A and streamed the installation on B through A. Current code no longer exposes that privileged assisted path and requires an administrator handoff for both; rerun acceptance on the final revision. |
 | Exposure and UI | A reached the authenticated HTTPS dashboard; B was denied. Metrics ports were not reachable from either guest. Firefox displayed all 26 panels with no blanks. |
 | Recovery | Reapply preserved credentials and running services. B's tunnel interruption left A healthy. Changing the interval from 5 to 10 seconds and back preserved history. External file edits stopped reapply. |
 | Update and removal | Only B upgraded from `node-exporter` 1.10.2-4 to 1.13.1-2. Repeat update was a no-op. Both guests, disk overlays, network, test instance and runtime/permanent test rule were removed. |

@@ -1,6 +1,6 @@
 ---
 name: devfleet-monitor
-description: Plan a private dashboard for a small group of Linux workstations or servers reachable over SSH, directly or through a jump host. Use for host metrics, not SSH activity monitoring. Start with a customizable /plan prompt; do not deploy on load.
+description: Plan a private dashboard for a small group of Linux workstations or servers reachable over SSH, directly or through a jump host. Use for host metrics, not SSH activity monitoring. Offer an editable planning request; do not deploy on load.
 ---
 
 # Devfleet Monitor
@@ -12,20 +12,24 @@ on the trusted LAN; the subjects can be elsewhere.
 
 ## On invocation
 
-If the user is not already planning, offer this editable starter with any
-facts the user supplied, then **stop**. The user starts plan mode, not you.
+Unless the user has already asked for a plan, return only this editable
+starter, filled in with any facts supplied, then **stop**. Do not run tools
+or send the request. Prefix it with `/plan ` in clients that accept an
+inline planning command; otherwise use plain text.
 
 ```text
-/plan Use devfleet-monitor. Monitor [subjects] from [server].
+Plan only, using devfleet-monitor. Monitor [subjects] from [server].
 SSH routes: [direct, via a jump host, or unknown]. Dashboard clients:
 [trusted LAN or selected devices]. Ask before any network access.
 Offer per-host choices, optional planning tools and a credit estimate.
 Give me an offline preview, validation steps and a rollback plan.
 ```
 
-In plan mode, follow the steps below. Resolve companion files relative to
-this skill, not the user's working directory. If assets are missing, give
-the README installation instructions; never fetch or invent missing code.
+An explicit planning request is enough; a special client mode is not
+required. Resolve bundled files from the single verified skill directory,
+not the user's working directory. If the origin is ambiguous or files are
+missing or resolve outside that directory, stop and ask for the complete
+reviewed package. Never fetch or invent missing code.
 
 ## Plan with the operator
 
@@ -33,22 +37,26 @@ the README installation instructions; never fetch or invent missing code.
    outstanding questions in small groups. Give a recommendation, tradeoff
    and "defer" option. Never request a password, private key or token.
    Distinguish user statements, observations, assumptions and unknowns.
-2. **Offer help:** "Use `agentic-project-planning`, help install it, or
-   continue with the short checklist?" Follow [companion choices](docs/planning.md#optional-tools).
-   If chosen and available, load the verified skill, use its sizing,
-   calibration and handoff guidance, and avoid full project governance
-   for a small installation. Otherwise use the worksheet below.
+2. **Offer help** if not already decided: "Use `agentic-project-planning`,
+   help install it, or continue with the short checklist?" Follow
+   [companion choices](docs/planning.md#optional-tools). Only load a requested,
+   verified companion. If declined, skip discovery and use the worksheet.
+   Never inspect usage history without separate permission.
 3. **Name the scope.** Which machine serves the dashboard? For each subject,
    record a stable public-safe label, SSH alias, expected identity, platform,
    jump if any, and who can authorize read-only checks. No scans or assumed
    host trust. Ask which SSH keys are already verified, not for their contents.
-   Unknown identities, incompatible platforms or unapproved routes block
-   execution. Never substitute another route.
-4. **Choose a change policy per subject:** observe an existing exporter,
-   give the operator a reviewed installer, or assist with an explicitly
-   approved install. Discuss exporter-only updates separately. Explain
-   privilege, package, restart and rollback consequences from
-   [the decision guide](docs/planning.md). No general upgrade or reboot.
+   Only Fedora 44 x86_64 is implemented for the server and subjects. For
+   other platforms describe gaps, not installation steps or a validation
+   claim. Unknown identities or unapproved routes also block execution.
+   Never substitute another route.
+4. **Choose a change policy per subject:** observe an existing exporter or
+   give the operator a reviewed installer. The `assisted` inventory value
+   still requires the same administrator-run handoff as `manual`; it never
+   authorizes an interpreter reading code from stdin. Discuss exporter-only
+   updates separately. Explain privilege, package, restart and rollback
+   consequences from [the decision guide](docs/planning.md). No general
+   upgrade or reboot.
 5. **Choose the server policy.** Confirm allowed clients, interface, address,
    firewall manager/zone, ports, certificate trust, authenticated access,
    login-only vs boot, available storage, metrics, interval and retention.
@@ -59,7 +67,7 @@ the README installation instructions; never fetch or invent missing code.
    Use the verified skill's own `monitor` executable by absolute path, not
    one from the current directory or PATH. Otherwise show a proposed inventory
    in the private plan with unresolved fields marked, not a claim of validation.
-   Do not write real deployment files in plan mode.
+   Keep the package read-only. Do not write deployment files while planning.
 7. **Hand back the plan.** Use [the worksheet](docs/planning.md#plan-and-handoff).
    Give the short decision summary first, identify remaining blockers,
    and stop for review. If a required action is unavailable, say so. Do not
@@ -75,6 +83,10 @@ read-only SSH, each installation, privilege, startup setting and firewall
 change. Never invent approvals to satisfy CLI flags. A changed inventory or
 different package transaction needs a fresh decision. No silent retry with a
 broader network, credential, platform or change mode.
+
+Never add a sudoers rule for `python3 -I -` or another interpreter that reads
+its program from stdin. Subject privilege stays with the administrator who
+runs the reviewed, digest-checked helper locally.
 
 Verify a single subject before expanding. Confirm label-to-host mappings,
 collector health and real data, not just a running process. Test TLS and login

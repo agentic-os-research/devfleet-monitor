@@ -9,10 +9,13 @@ import ipaddress
 import json
 import os
 import re
+import resource
 import shlex
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import exporter
@@ -34,6 +37,7 @@ VALUES = {
 }
 REQUIRED = ("HostName", "User", "IdentityFile", "HostKeyAlias", "UserKnownHostsFile")
 ACTIONS = ("apply", "remove", "update-exporter", "preview")
+OUTPUT_LIMIT = 1 << 20
 STRICT = """\
 Host *
   BatchMode yes
@@ -186,16 +190,49 @@ def ssh_config(site, source):
     return "\n".join([header, *blocks, STRICT])
 
 
+def _limit_output():
+    """Child-only file-size limit for captured SSH output."""
+    _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    wanted = OUTPUT_LIMIT + 1
+    soft = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+def _bounded_run(argv, stdin, timeout):
+    """Run with bounded stdout and stderr, returning byte strings."""
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        proc = subprocess.run(
+            argv,
+            input=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            timeout=timeout,
+            check=False,
+            preexec_fn=_limit_output,
+        )
+        stdout.seek(0)
+        stderr.seek(0)
+        out = stdout.read(OUTPUT_LIMIT + 1)
+        err = stderr.read(OUTPUT_LIMIT + 1)
+    overflow = (
+        len(out) > OUTPUT_LIMIT
+        or len(err) > OUTPUT_LIMIT
+        or proc.returncode == -signal.SIGXFSZ
+    )
+    if overflow:
+        err = f"remote output exceeded {OUTPUT_LIMIT} bytes".encode()
+        return subprocess.CompletedProcess(argv, proc.returncode or 1, b"", err)
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def _ssh(node, config, command, stdin, timeout):
-    """Run one remote argv over the generated configuration; returns CompletedProcess."""
+    """Run one remote argv over the generated configuration."""
     argv = [SSH, "-F", str(config), "-T", "--", node["ssh_alias"], shlex.join(command)]
-    return subprocess.run(
+    return _bounded_run(
         argv,
-        input=stdin,
-        capture_output=True,
-        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
-        timeout=timeout,
-        check=False,
+        stdin,
+        timeout,
     )
 
 
@@ -209,37 +246,48 @@ def _helper():
     return data, hashlib.sha256(data).hexdigest()
 
 
-def _call(node, config, instance, action, sudo=False):
-    """Stream the reviewed helper over authenticated SSH; never stage it in a user path."""
-    data, _ = _helper()
-    command = ["/usr/bin/python3", "-I", "-", action, node["expected_host"], instance]
-    if sudo:
-        command = ["/usr/bin/sudo", "-A", "--", *command]
-    proc = _ssh(node, config, command, data, 3600 if sudo else 300)
+def _safe_text(value, limit=600):
+    """Render untrusted text without active terminal control characters."""
+    text = value if isinstance(value, str) else repr(value)
+    return text[-limit:].encode("unicode_escape", "backslashreplace").decode("ascii")
+
+
+def _result(node, action, proc):
+    """Parse one bounded helper result and render remote errors inert."""
     lines = [
         x
         for x in proc.stdout.decode(errors="replace").splitlines()
         if x.startswith("HMOS-RESULT ")
     ]
-    detail = proc.stderr.decode(errors="replace")[-600:].strip()
+    detail = _safe_text(proc.stderr.decode(errors="replace").strip())
     if not lines:
-        if sudo and "sudo" in detail:
-            raise HandoffRequired(
-                f"{node['label']}: sudo -A is unavailable ({detail}).\n"
-                + handoff(node, instance, action)
-            )
         raise RuntimeError(
             f"{node['label']}: SSH or helper failed (exit {proc.returncode}): {detail}"
         )
-    result = json.loads(lines[-1].removeprefix("HMOS-RESULT "))
+    try:
+        result = json.loads(lines[-1].removeprefix("HMOS-RESULT "))
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"{node['label']}: helper returned malformed JSON"
+        ) from error
+    if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+        raise RuntimeError(f"{node['label']}: helper returned a malformed result")
     if action != "check" and detail:
         print(f"{node['label']}: {detail}", file=sys.stderr)
-    if proc.returncode or not result.get("ok"):
+    if proc.returncode or not result["ok"]:
+        message = _safe_text(result.get("message", detail))
         raise RuntimeError(
             f"{node['label']}: helper {action} stopped (exit {proc.returncode}): "
-            f"{result.get('message', detail)}"
+            f"{message}"
         )
     return result
+
+
+def _call(node, config, instance, action):
+    """Stream the helper for an unprivileged read-only check."""
+    data, _ = _helper()
+    command = ["/usr/bin/python3", "-I", "-", action, node["expected_host"], instance]
+    return _result(node, action, _ssh(node, config, command, data, 300))
 
 
 def handoff(node, instance, action):
@@ -252,13 +300,23 @@ def handoff(node, instance, action):
         f"sudo -A mkdir -m 0700 {folder}   # stop if it already exists",
         f"sudo -A install -o root -g root -m 0644 exporter.py {folder}/exporter.py",
         f"sudo -A sha256sum {folder}/exporter.py   # must print {digest}",
-        f"{run} preview {host} {instance}   # review the signed package changes",
-        f"{run} {action} {host} {instance}   # exit 0 done, 3 refused, 1 failed",
-        f"sudo -A rm {folder}/exporter.py && sudo -A rmdir {folder}",
-        "Rerun the controller; it verifies the result read-only over SSH.",
     ]
-    if action == "remove":
-        del steps[4]
+    if action != "remove":
+        steps.append(
+            f"{run} preview {host} {instance}   # review the signed package changes"
+        )
+    if action != "preview":
+        steps.append(
+            f"{run} {action} {host} {instance}   # exit 0 done, 3 refused, 1 failed"
+        )
+    steps.append(f"sudo -A rm {folder}/exporter.py && sudo -A rmdir {folder}")
+    if action == "preview":
+        steps.append("Review the preview; no controller-side change was made.")
+    else:
+        resume = "apply" if action == "update-exporter" else action
+        steps.append(
+            f"Rerun the controller {resume}; it verifies the result read-only over SSH."
+        )
     lines = [
         f"On {host} (inventory label {node['label']}), as an administrator.",
         "Without a sudo askpass helper, run the same commands without 'sudo -A'",
@@ -300,7 +358,7 @@ def _validate(node, config, instance, action):
 
 
 def manage(node, config, instance, action):
-    """Verify identity read-only, then observe, hand off or assist one action."""
+    """Verify identity read-only, then observe or require an administrator handoff."""
     _validate(node, config, instance, action)
     mode = node["mode"]
     if mode == "existing":
@@ -322,22 +380,6 @@ def manage(node, config, instance, action):
                 )
         return
     done = _done(_call(node, config, instance, "check"), action)
-    if mode == "manual":
-        if not done:
-            raise HandoffRequired(handoff(node, instance, action))
+    if done:
         return
-    if done and action != "update-exporter":
-        return
-    result = _call(node, config, instance, action, sudo=True)
-    if action == "preview":
-        print(
-            f"{node['label']} package preview:",
-            *result.get("transaction", []),
-            sep="\n  ",
-        )
-        return
-    verify = "remove" if action == "remove" else "apply"
-    if not _done(_call(node, config, instance, "check"), verify):
-        raise RuntimeError(
-            f"{node['label']}: {action} did not verify; see helper output"
-        )
+    raise HandoffRequired(handoff(node, instance, action))
